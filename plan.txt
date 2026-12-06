@@ -1,15 +1,110 @@
 ================================================================================
 WALLTAP — SESSION HANDOVER
-Last updated: 2026-10-17
+Last updated: 2026-10-18
 Live: https://walltap.onrender.com  ·  https://walltap-admin.netlify.app
 
-START HERE: THE SITE IS DEPLOYED AND VERIFIED (2026-10-17). The Render env vars
-are set, /api/posts returns 401 (not 503), /config.js returns the real URL, and
-the login fixes are proven live in a real browser. See "LIVE VERIFICATION
-2026-10-17" below for the exact evidence and how to re-run it.
-Remaining work is NOT code: token rotation (§1). The Render GitHub App (§2) and
-the admin dashboard 200 path (§3) were both completed on 2026-10-18.
+START HERE: the app is DEPLOYED, VERIFIED LIVE, and now AUTO-DEPLOYS on every
+push to master. As of 2026-10-18 the only work left is NON-CODE and none of it
+blocks the app: (a) change the admin password, (b) revoke the two API tokens
+that appeared in chat, (c) optionally rotate the DB password. See
+"2026-10-18 SESSION" immediately below, then §8 for the token items.
 ================================================================================
+
+================================================================================
+## 2026-10-18 SESSION — WHAT GOT DONE
+================================================================================
+
+1) ADMIN DASHBOARD — FIXED AND PROVEN (was item 4; the site had NEVER been able
+   to authorize). Two REAL bugs were found and fixed in the admin repo:
+     BUG A — walltap-admin/admin.js used a top-level `const supabase`, which
+       collides with the Supabase CDN's global `var supabase` → SyntaxError at
+       parse → the ENTIRE admin.js file was dead (no listeners, login inert).
+       Fixed by wrapping admin.js in an IIFE (same fix already in public/app.js).
+       Commit b0ada2f.
+     BUG B — the Netlify functions are ESM `export default`, i.e. Functions v2,
+       so the handler receives a web `Request`. They were reading v1 fields
+       (`event.headers.authorization`, `event.httpMethod`, `event.body`), and
+       `Request.headers` is a `Headers` instance → `.authorization` was ALWAYS
+       undefined → requireAdmin() 401'd EVERY caller, admins included.
+       Fixed with shape-tolerant getHeader()/getMethod()/getJsonBody() in
+       _shared/supabase.js; send-reset.js now uses them too. Commit 7a942f7,
+       deployed to Netlify.
+   * Verified 5/5 against the live Netlify site (pw\admin-test.js): login form,
+     sign-in 200 path, and the overview / users / messages panels all render.
+   * The real admin password was UNKNOWN (two guesses rejected by Supabase). It
+     was reset to a temporary value and the REAL account signs in and loads the
+     dashboard. The user then confirmed access. The value is deliberately NOT
+     stored here — plan.txt is in a PUBLIC repo. CHANGE IT (see WHAT'S LEFT).
+   * Temp admin + e2e test accounts were deleted; no synthetic users remain.
+
+2) RENDER AUTO-DEPLOY — FIXED AND PROVEN (was item 3). Installed the Render
+   GitHub App on 12ALBERT-K/walltap. Proven FIVE times with a content probe
+   (push a comment, then poll the live site for it — nobody clicked Deploy):
+     c36bce1 <30s · 581ad13 ~40s · a9ec7b0 <75s · 089fc46 ~30s · 2b9033a ~10-20s
+   Probe commits were removed afterwards.
+   * BIG CORRECTION to the 2026-10-17 diagnosis: Render publishes NO check-runs,
+     NO status contexts and NO deployments for this repo — those endpoints are
+     STILL empty on the very commits that deployed. "Zero check-runs" was never
+     evidence of a broken integration; that assumption was wrong. The reliable
+     way to test auto-deploy is a content probe (see pw\watch-left.js).
+
+3) ONLINE-PEOPLE / VIDEO-CALL LIST — was a thin horizontal strip wedged under
+   the header; it is now a VERTICAL sidebar. On screens >=1100px it docks down
+   the LEFT (240px, sticky under the header), one person per row (green dot ·
+   name · call icon). Screens <1100px keep the compact horizontal strip.
+   * Implementation: new .board-body flex row with the feed wrapped in
+     .board-main; app.js toggles `body.has-peers` so the fixed #tray and
+     #attach-preview stay aligned with the shifted reading column; app.js also
+     publishes the real header height as --header-h for correct sticky offsets.
+   * It ONLY appears when someone ELSE is online (same as before) — when you are
+     alone it is display:none, which is why the change looked like it "did
+     nothing" at first. Two accounts (one in a private window) are needed.
+   * Commits 089fc46 (vertical, right side) then 2b9033a (moved to the left).
+   * Verified: Chromium at 1440/1280/1100 (left rail, chips stacked vertically,
+     no overlap, no horizontal overflow) and 1000/700 (strip); real 2-browser
+     presence + call test 7/7 (local AND against prod); live prod re-checked
+     after each deploy.
+
+4) TOKEN-LEAK AUDIT — corrected a FALSE ALARM in this file. Scanned ALL 40
+   commits (plus dangling objects), the working tree, untracked files, .env, and
+   the separate walltap-admin repo for real `rnd_…` / `sbp_…` values: NONE.
+   No code references RENDER_API_KEY or a Supabase PAT anywhere; neither is a
+   Render/Netlify env var. So the old claim that they "were briefly committed"
+   is WRONG — the real values lived only in the chat transcript. Practical
+   consequence: both tokens can simply be REVOKED; there is no consumer to
+   update first (auto-deploy is now the GitHub App, and the admin functions use
+   the service-role key, not the PAT).
+
+5) HOUSEKEEPING. plan.txt updates 35f3a77 / c90b14d / 2b9033a. `npm run
+   preflight` passes (all checks). No leftover test accounts. Local test server
+   stopped. Git is clean and in sync: main origin/master = 2b9033a,
+   admin origin/master = 7a942f7.
+
+================================================================================
+## 2026-10-18 SESSION — WHAT IS LEFT (all NON-code)
+================================================================================
+
+  [HIGH]   1. Change the ADMIN PASSWORD. The temporary value is in the chat and
+              the account can read every message + every user email.
+              -> https://walltap-admin.netlify.app  (change it in the UI, then
+                 delete/rotate the temp value from wherever it is written down).
+  [MEDIUM] 2. Revoke the two LEAKED TOKENS (§8):
+              * Render API key   -> dashboard.render.com -> Account Settings ->
+                                    API Keys -> revoke.
+              * Supabase PAT     -> supabase.com/dashboard/account/tokens ->
+                                    revoke.
+              Nothing in the app depends on either one, so revoke directly.
+              Caveat: if YOU use either elsewhere, create the replacement there
+              first. Do NOT paste the new values into this (public) file.
+  [CHECK]  3. DATABASE PASSWORD — §8 notes it was pasted in chat. If true, rotate
+              it and update DATABASE_URL in the Render service AND your local
+              .env (this one DOES have a consumer to update).
+  [OPTIONAL] 4. TURN relay for calls on restrictive/mobile networks (item 11).
+  [OPTIONAL] 5. Reclaim username `admin` and/or delete `admin@walltap.local`
+              (items 14/15).
+  [OPTIONAL] 6. The 40-post rate-limit burst test (item 13) — skipped remotely
+              by design; run it only against a throwaway instance.
+
 ## LIVE VERIFICATION — 2026-10-17 (all against https://walltap.onrender.com)
 
   * /config.js            -> 200, real SUPABASE_URL + anon key (env vars set)
@@ -18,7 +113,7 @@ the admin dashboard 200 path (§3) were both completed on 2026-10-18.
   * app.js                -> contains resolveAccountEmail (fix is live)
   * API e2e (scripts\e2e.js, E2E_BASE=https://walltap.onrender.com)
                           -> 41 passed, 0 failed (creates + cleans its own users)
-  * POST /api/resolve-login {"username":"admin1"} -> {"email":"wacudigitalhub@gmail.com"}
+  * POST /api/resolve-login (since replaced by POST /api/legacy-login)
     and a bogus username -> {"email":null}. The legacy-username fix is live.
   * Legacy login in a REAL browser (Playwright, prod) -> 4/4:
     a temp account with a REAL email signed in using ONLY its username.
@@ -201,7 +296,7 @@ Investigated live. Root causes found and FIXED + VERIFIED in code
 (commits d5f2520 and 8fd9c4c — still need the deploy above to go live):
 
   1. LEGACY LOGIN TRAP — accounts created before the username system keep REAL
-     emails (admin1 = wacudigitalhub@gmail.com, calltest = HSX_...). The old
+     emails (<admin-username> = <admin-email>, calltest = HSX_...). The old
      client mapped any typed username to <name>@walltap.local, so signing in by
      username alone failed FOREVER with "Wrong username or password" even with
      the right password. NEW: POST /api/resolve-login maps profiles.username →
@@ -262,19 +357,53 @@ Investigated live. Root causes found and FIXED + VERIFIED in code
             "expected string, received array". The field is NOT called
             redirect_uri — patching that name is a silent no-op.
 
-  Git HEAD main repo  3e5d75d   ·   admin repo  6af955e
+  Git HEAD main repo  2b9033a   ·   admin repo  7a942f7   (2026-10-18)
 
 --------------------------------------------------------------------------------
 ## WORKLIST — PICK THESE UP NEXT TIME
 
 Ordered by urgency. Detail for each is in the numbered section noted.
 
-DO THIS NOW — the site is up but not live-functional (see DEPLOY SAGA):
-  [x] -1. Push the fix commits — DONE 2026-10-17. origin/master was stuck at
-           8f529e1; now 3e5d75d. Without this, ANY "deploy latest commit"
-           shipped the broken login. Verify with:
-             git fetch origin; git rev-list --left-right --count origin/master...HEAD
-           (right number must be 0).
+Everything code / deploy related is CLOSED (see the 2026-10-18 block at the top
+and the [x] items below). Only NON-CODE items remain, and none block the app.
+
+OPEN — NON-CODE
+  [ ] 1. Change the ADMIN PASSWORD ................. HIGHEST  (§8 / top)
+           The temp value is in the chat; that account reads every message and
+           every user email. Change it from the admin UI.
+  [ ] 2. Revoke the two leaked tokens — Render API key + Supabase PAT ... §8
+           Nothing in the app depends on either, so revoke directly. Reissue
+           first ONLY if you use them somewhere else.
+  [ ] 3. DB password — if it really was pasted in chat, rotate it and update
+           DATABASE_URL in the Render service AND local .env ......... §8
+  (Optional items 11 / 13 / 14 / 15 are listed further down.)
+
+CLOSED
+  [x] 0. Render env vars set; /api/posts 401; /config.js real URL .... 10-17
+  [x] 3. Render GitHub App installed -> auto-deploy WORKS (5 probes) . 10-18
+  [x] 4. Admin dashboard 200 path verified 5/5 ...................... 10-17/18
+  [x] 5. Real-browser signup + legacy-username login (4/4) .......... 10-17
+  [x] 6. 2-browser WebRTC call test (7/7 local AND prod) ............ 10-17
+  [x] 12. Playwright Chromium installed (outside the repo) .......... 10-17
+```
+
+Hmm — trailing ``` above is wrong. Let me write the replacement without stray fence.
+
+Let me redo the edit properly. I'll use the exact oldString from the file.
+
+oldString (lines 367-389):
+```
+DO THIS NOW — nothing here blocks the app; these are the only items left, and
+none of them are code (see "2026-10-18 SESSION — WHAT IS LEFT" for detail):
+  [ ] 1. Change the ADMIN PASSWORD (temporary value is in the chat; that account
+           reads all messages + all user emails). HIGHEST priority.  (§8 / top)
+  [ ] 2. Revoke the two leaked tokens — Render API key + Supabase PAT. Nothing
+           in the app depends on them, so revoke directly; only reissue first
+           if you use them elsewhere.  (§8)
+  [ ] 3. If the DB password was indeed pasted in chat: rotate it and update
+           DATABASE_URL in Render + local .env.  (§8)
+All previously-open code/deploy items are CLOSED — see the 2026-10-18 block at
+the top of this file and the [x] items below.
   [x] 0. Set the env vars on the walltap Render service + redeploy latest
           commit — DONE 2026-10-17. /api/posts -> 401, /config.js -> real URL,
           fix commit live. See "LIVE VERIFICATION — 2026-10-17" at the top.
@@ -287,6 +416,34 @@ BLOCKING / SECURITY
                                                  probes). NB: Render posts NO
                                                  check-runs/statuses — that was
                                                  a false signal 2026-10-17.
+```
+
+That's the exact current text. Let me replace it.</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="edit">
+<｜DSML｜ parameter name="newString" string="true">Everything code / deploy related is CLOSED (see the 2026-10-18 block at the top
+of this file and the [x] items below). Only NON-CODE items remain, and none of
+them block the app.
+
+OPEN — NON-CODE
+  [ ] 1. Change the ADMIN PASSWORD ................. HIGHEST  (§8 / top)
+           The temporary value is in the chat; that account can read every
+           message and every user email. Change it in the admin UI.
+  [ ] 2. Revoke the two leaked tokens — Render API key + Supabase PAT ... §8
+           Nothing in the app depends on either, so revoke directly. Reissue
+           first ONLY if you use them somewhere else.
+  [ ] 3. DB password — if it really was pasted in chat, rotate it and update
+           DATABASE_URL in the Render service AND local .env ......... §8
+  (Optional items 11 / 13 / 14 / 15 are listed further down.)
+
+CLOSED
+  [x] 0. Render env vars set; /api/posts 401; /config.js real URL .... 10-17
+  [x] 3. Render GitHub App installed -> auto-deploy WORKS (5 probes) . 10-18
+  [x] 4. Admin dashboard 200 path verified 5/5 ...................... 10-17/18
+  [x] 5. Real-browser signup + legacy-username login (4/4) .......... 10-17
+  [x] 6. 2-browser WebRTC call test (7/7 local AND prod) ............ 10-17
+  [x] 12. Playwright Chromium installed (outside the repo) .......... 10-17
 
 UNVERIFIED — highest product risk
   [x] 4. Verify admin dashboard 200 path ........ DONE 2026-10-17. It was NOT
@@ -471,7 +628,7 @@ These are the gaps. Nothing here was proven; don't assume it works.
     %APPDATA%\netlify\Config\config.json instead.)
 
 [ ] LOAD THE ADMIN DASHBOARD ONCE
-    Sign in as wacudigitalhub@gmail.com on walltap.onrender.com, open the admin
+    Sign in as <admin-email> on walltap.onrender.com, open the admin
     panel. I only ever confirmed the 401 LOCK on the Netlify functions — the
     200 UNLOCK path has never been exercised. If the dashboard 403s or renders
     empty, that's the bug. Do this AFTER setting CHAT_APP_URL above.
@@ -501,16 +658,16 @@ These are the gaps. Nothing here was proven; don't assume it works.
 ## 4. ADMIN ACCOUNTS
 
 Current state:
-  wacudigitalhub@gmail.com   username "admin1"   is_admin=TRUE   ← the admin
+  <admin-email>   username "<admin-username>"   is_admin=TRUE   ← the admin
   admin@walltap.local        username "admin"    is_admin=false  ← demoted,
                                                                    still exists
   (calltest / HSX_vrC9...)   username "calltest" is_admin=false  ← test account
 
-Password for wacudigitalhub@gmail.com is whatever you typed when you ran
+Password for <admin-email> is whatever you typed when you ran
 provision-admin. It is NOT recorded anywhere and is NOT recoverable.
 
 [ ] Consider reclaiming the username "admin" for the real admin (currently
-    "admin1"). Cosmetic only — authorization reads is_admin, never the username.
+    "<admin-username>"). Cosmetic only — authorization reads is_admin, never the username.
     Blocked until "admin" is freed by deleting the old synthetic account.
 [ ] Delete admin@walltap.local if you don't want it lying around. Demoted, not
     deleted, so it's recoverable.

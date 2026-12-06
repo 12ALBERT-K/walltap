@@ -168,21 +168,22 @@ async function apiFetch(url, options = {}) {
   return fetch(url, opts);
 }
 
-// Maps a username to the account's real login email. Accounts created before
-// the username system ("Phase 5") keep real emails, so a username sign-in that
-// never reaches them would otherwise fail forever even with the right password.
-// Called once, only as a fallback after a synthetic-address sign-in misses.
-// Returns null on any failure so login latency never depends on this endpoint.
-async function resolveAccountEmail(username) {
+// Sign-in fallback for accounts created before the username system (they live
+// under a real email, so <username>@walltap.local misses them). The server
+// verifies the password and returns session tokens only — the account's email
+// never reaches the browser. Returns null on any failure.
+async function legacyLogin(username, password) {
   try {
-    const res = await apiFetch("/api/resolve-login", {
+    const res = await fetch("/api/legacy-login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username }),
+      body: JSON.stringify({ username, password }),
     });
     if (!res.ok) return null;
     const data = await parseJsonSafe(res);
-    return (data && data.email) || null;
+    return data && data.access_token && data.refresh_token
+      ? { access_token: data.access_token, refresh_token: data.refresh_token }
+      : null;
   } catch (_) {
     return null;
   }
@@ -1025,10 +1026,10 @@ async function handleAuth() {
       // synthetic <username>@walltap.local address doesn't exist. Resolve the
       // stored email once and retry — typing your username must always work.
       if (result.error && login.synthetic && /invalid login credentials/i.test(result.error.message)) {
-        const realEmail = await resolveAccountEmail(login.username);
-        if (realEmail && realEmail !== login.email) {
-          const retry = await supabase.auth.signInWithPassword({ email: realEmail, password });
-          if (!retry.error) result = retry;
+        const tokens = await legacyLogin(login.username, password);
+        if (tokens) {
+          const retry = await supabase.auth.setSession(tokens);
+          if (!retry.error && retry.data && retry.data.session) result = retry;
         }
       }
 

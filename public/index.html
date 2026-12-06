@@ -1253,7 +1253,8 @@
 
 <!-- Runtime config (Supabase URL + anon key) and Supabase client -->
 <script src="/config.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<!-- supabase-js 2.116.0, self-hosted (public/vendor/) so no third-party script runs on this page -->
+<script src="/vendor/supabase.js"></script>
 <!-- Frontend logic -->
 <script src="app.js"></script>
 </body>

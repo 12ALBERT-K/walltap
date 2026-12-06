@@ -198,9 +198,14 @@ const SCHEMA_SQL = `
     IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='realtime' AND tablename='messages' AND policyname='authenticated can receive broadcasts') THEN
       CREATE POLICY "authenticated can receive broadcasts" ON realtime.messages FOR SELECT TO authenticated USING (true);
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='realtime' AND tablename='messages' AND policyname='authenticated can send broadcasts') THEN
-      CREATE POLICY "authenticated can send broadcasts" ON realtime.messages FOR INSERT TO authenticated WITH CHECK (true);
-    END IF;
+    -- Clients may send broadcasts on any channel EXCEPT "board". Only the server
+    -- (service role, which bypasses RLS) may publish post-created/post-deleted,
+    -- otherwise any signed-in user could forge posts or fake deletions for
+    -- everyone. Dropped + recreated each boot so the old WITH CHECK (true)
+    -- policy is replaced on existing databases.
+    DROP POLICY IF EXISTS "authenticated can send broadcasts" ON realtime.messages;
+    CREATE POLICY "authenticated can send broadcasts" ON realtime.messages
+      FOR INSERT TO authenticated WITH CHECK (realtime.topic() <> 'board');
   END
   $$;
 
@@ -322,7 +327,7 @@ app.use((req, res, next) => {
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Content-Security-Policy",
     "default-src 'self'; " +
-    "script-src 'self' https://cdn.jsdelivr.net; " +
+    "script-src 'self'; " +
     "style-src 'self' 'unsafe-inline'; " +
     "img-src 'self' data: blob: https://*.supabase.co; " +
     "media-src 'self' blob: https://*.supabase.co; " +
@@ -342,10 +347,6 @@ app.get("/config.js", (req, res) => {
     `window.SUPABASE_ANON_KEY=${JSON.stringify(SUPABASE_ANON_KEY)};`
   );
 });
-
-// ── POST /api/resolve-login ──────────────────────────────────
-// (Route is registered below, after the rate limiters it needs — see the
-//  "Rate limiting" section for the loginLimiter definition.)
 
 // ── Auth helpers ──────────────────────────────────────────────
 function displayName(user) {
@@ -407,33 +408,47 @@ const loginLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
 const getLimiter   = rateLimit({ windowMs: 60 * 1000, max: 120 });
 const refreshLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
 
-// ── POST /api/resolve-login ──────────────────────────────────
-// Maps a username to the account's real login email.
+// ── POST /api/legacy-login ───────────────────────────────────
+// Sign-in fallback for accounts created BEFORE the username system: they live
+// under a real email, so <username>@walltap.local misses them.
 //
-// Accounts created since the username system (Phase 5) sign in as
-// <username>@walltap.local, so "type your username" always matches. Accounts
-// created BEFORE it (the admin, calltest, any real-email account) keep their
-// original email, so typing the username alone used to fail forever with
-// "Wrong username or password" — even with the correct password, because the
-// app had no way to know the account lived under a real email.
-//
-// The browser falls back to this once when a username sign-in misses. It
-// returns the profile's real email, or null when no profile matches, so the
-// follow-up sign-in attempt keeps exactly the same shape. Email is read via
-// admin_profiles, which is service_role-only (see SCHEMA_SQL).
-app.post("/api/resolve-login", loginLimiter, asyncHandler(async (req, res) => {
-  const username = String(((req.body || {}).username) || "")
-    .trim().toLowerCase().slice(0, 40);
-  if (!username) return res.json({ email: null });
+// The old /api/resolve-login returned that real email to anyone who asked, which
+// leaked every legacy user's email and confirmed which usernames exist. Here the
+// email never leaves the server: the server verifies the password itself and
+// hands back only session tokens. Every failure — unknown user, wrong password,
+// malformed input — gives the same 401, so nothing about the account is revealed.
+const legacyLoginLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
+
+app.post("/api/legacy-login", legacyLoginLimiter, asyncHandler(async (req, res) => {
+  const fail = () => res.status(401).json({ error: "Wrong username or password." });
+  const body = req.body || {};
+  const username = String(body.username || "").trim().toLowerCase().slice(0, 40);
+  const password = typeof body.password === "string" ? body.password : "";
+  if (!username || !password || password.length > 200 || !SUPABASE_URL || !SUPABASE_ANON_KEY) return fail();
 
   const { data, error } = await supabase
     .from("admin_profiles")
     .select("email")
     .eq("username", username)
     .maybeSingle();
-  if (error) return res.status(500).json({ error: "Failed to look up that username." });
+  if (error) return res.status(500).json({ error: "Login failed. Try again." });
+  if (!data || !data.email) return fail();
 
-  res.json({ email: data ? data.email : null });
+  // Fresh client per request: signInWithPassword keeps the session in the client
+  // instance, so a shared one would mix up concurrent logins.
+  const anon = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  const { data: signIn, error: signErr } = await anon.auth.signInWithPassword({
+    email: data.email,
+    password
+  });
+  if (signErr || !signIn || !signIn.session) return fail();
+
+  res.json({
+    access_token:  signIn.session.access_token,
+    refresh_token: signIn.session.refresh_token
+  });
 }));
 
 // Feed paging. The default page is deliberately small: it is also the number of
