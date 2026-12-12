@@ -5,6 +5,8 @@ const crypto     = require("crypto");
 const multer     = require("multer");
 const { createClient } = require("@supabase/supabase-js");
 const { Pool }   = require("pg");
+const { hasVapid, getPublicKey, isAllowedEndpoint } = require("./lib/push");
+const notify = require("./lib/notify");
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -20,6 +22,7 @@ process.on("unhandledRejection", (reason) => {
 });
 process.on("uncaughtException", (err) => {
   console.error("uncaughtException:", err.stack || err.message);
+  process.exit(1);
 });
 
 // Express 4 does NOT forward a rejected promise from an async handler to the
@@ -37,7 +40,12 @@ const DATABASE_URL              = process.env.DATABASE_URL || "";
 const STORAGE_BUCKET            = process.env.STORAGE_BUCKET || "uploads";
 const MAX_FILE_SIZE_MB          = Number(process.env.MAX_FILE_SIZE_MB || 15);
 const MAX_FILES                 = Number(process.env.MAX_FILES || 5);
-const SIGNED_URL_TTL_SECONDS    = Number(process.env.SIGNED_URL_TTL_SECONDS || 60 * 60 * 24 * 7);
+// Short-lived signed URLs reduce the window where a leaked ?token= URL stays valid.
+// The client refreshes expired attachment URLs via /api/posts/refresh-files.
+const SIGNED_URL_TTL_SECONDS    = Number(process.env.SIGNED_URL_TTL_SECONDS || 60 * 60);
+const DB_SSL_REJECT_UNAUTHORIZED = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
+const STARTUP_RETRY_MS          = Number(process.env.STARTUP_RETRY_MS || 5000);
+const STARTUP_RETRY_MAX_MS      = Number(process.env.STARTUP_RETRY_MAX_MS || 60000);
 
 const REQUIRED = { SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY };
 const MISSING  = Object.entries(REQUIRED).filter(([, v]) => !v).map(([k]) => k);
@@ -146,6 +154,38 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS events_created_at_idx ON events(created_at);
   CREATE INDEX IF NOT EXISTS events_event_type_idx ON events(event_type);
   ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+
+  -- push_subscriptions: Web Push endpoints (service-role only).
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id          bigserial PRIMARY KEY,
+    user_id     uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    endpoint    text NOT NULL UNIQUE,
+    p256dh      text NOT NULL,
+    auth        text NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    updated_at  timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS push_subscriptions_user_id_idx ON push_subscriptions(user_id);
+  ALTER TABLE push_subscriptions ENABLE ROW LEVEL SECURITY;
+
+  -- notification_prefs: per-user notification settings (service-role only).
+  CREATE TABLE IF NOT EXISTS notification_prefs (
+    user_id          uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    messages         boolean NOT NULL DEFAULT true,
+    mentions         boolean NOT NULL DEFAULT true,
+    calls            boolean NOT NULL DEFAULT true,
+    digest           boolean NOT NULL DEFAULT true,
+    quiet_start      smallint,
+    quiet_end        smallint,
+    tz               text NOT NULL DEFAULT 'UTC',
+    last_seen_at     timestamptz,
+    last_digest_at   timestamptz,
+    ignored_digests  integer NOT NULL DEFAULT 0,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now()
+  );
+  ALTER TABLE notification_prefs ENABLE ROW LEVEL SECURITY;
+
 
   -- admin_profiles: exposes auth.users.email to admins only.
   -- A plain view runs with its OWNER's privileges and so bypasses RLS, while
@@ -276,10 +316,10 @@ async function initSchema() {
     console.log("   Schema        → skipped (no DATABASE_URL; assuming tables exist)");
     return;
   }
-  const pool = new Pool({
-    connectionString: DATABASE_URL,
-    ssl: DATABASE_URL.includes("sslmode=") ? undefined : { rejectUnauthorized: false }
-  });
+  const ssl = DATABASE_URL.includes("sslmode=")
+    ? undefined
+    : { rejectUnauthorized: DB_SSL_REJECT_UNAUTHORIZED };
+  const pool = new Pool({ connectionString: DATABASE_URL, ssl });
   try {
     await pool.query(SCHEMA_SQL);
     console.log("   Schema        → ensured");
@@ -300,7 +340,9 @@ async function ensureBucket() {
 }
 
 // ── Multer config (in-memory; files stream straight to Storage) ─
-const ALLOWED_EXT = /\.(png|jpe?g|gif|webp|pdf|txt|md|csv|json|js|ts|py|html|css|mp3|wav|ogg|m4a|mp4|webm|zip)$/i;
+// Active-content types (.html/.js/.svg) are intentionally excluded: serving
+// user-supplied active content from this origin would enable stored XSS.
+const ALLOWED_EXT = /\.(png|jpe?g|gif|webp|pdf|txt|md|csv|json|mp3|wav|ogg|m4a|mp4|webm|zip)$/i;
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -346,6 +388,19 @@ app.get("/config.js", (req, res) => {
     `window.SUPABASE_URL=${JSON.stringify(SUPABASE_URL)};` +
     `window.SUPABASE_ANON_KEY=${JSON.stringify(SUPABASE_ANON_KEY)};`
   );
+});
+
+// Liveness/readiness probe for Render and uptime pingers.
+// 200 when initialized; 503 while starting/misconfigured so monitors see downtime.
+app.get("/health", (req, res) => {
+  const body = {
+    ok: ready,
+    ready,
+    configured: MISSING.length === 0,
+    supabase: Boolean(supabase),
+    time: new Date().toISOString()
+  };
+  res.status(ready ? 200 : 503).json(body);
 });
 
 // ── Auth helpers ──────────────────────────────────────────────
@@ -519,8 +574,119 @@ async function fetchFilesByPost(postIds) {
 // pages. The newest page comes back by default — ordering ascending and then
 // truncating would show a new visitor the 50 *oldest* posts on the board.
 // Response stays a plain array, oldest-first, to match the bottom-anchored feed.
+
+// -- Notification prefs / push --------------------------------
+const prefsLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
+const pushLimiter  = rateLimit({ windowMs: 60 * 1000, max: 30 });
+const callNotifyLimiter = rateLimit({ windowMs: 60 * 1000, max: 20 });
+
+async function markSeenThrottled(userId) {
+  try { await notify.markSeen(supabase, userId); } catch (_) {}
+}
+
+app.get("/api/notification-prefs", prefsLimiter, requireAuth, asyncHandler(async (req, res) => {
+  try {
+    const prefs = await notify.getPrefs(supabase, req.user.id);
+    res.json({ prefs });
+  } catch (_) {
+    res.status(500).json({ error: "Failed to load notification preferences." });
+  }
+}));
+
+app.put("/api/notification-prefs", prefsLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const prefs = notify.normalizePrefs(req.body || {}, req.user.id);
+  if (prefs && prefs.error) return res.status(400).json({ error: prefs.error });
+  try {
+    const { data, error } = await notify.upsertPrefs(supabase, prefs);
+    if (error) return res.status(500).json({ error: "Failed to save notification preferences." });
+    res.json({ prefs: data || prefs });
+  } catch (_) {
+    res.status(500).json({ error: "Failed to save notification preferences." });
+  }
+}));
+
+app.get("/api/push/key", pushLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!hasVapid()) return res.status(404).json({ error: "Push not configured." });
+  res.json({ key: getPublicKey() });
+}));
+
+app.post("/api/push/subscribe", pushLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const sub = req.body && req.body.subscription;
+  if (!sub || typeof sub !== "object") return res.status(400).json({ error: "Invalid subscription." });
+  const endpoint = String(sub.endpoint || "");
+  if (!isAllowedEndpoint(endpoint)) return res.status(400).json({ error: "Invalid subscription." });
+  const keys = sub.keys || {};
+  if (typeof keys.p256dh !== "string" || typeof keys.auth !== "string") {
+    return res.status(400).json({ error: "Invalid subscription." });
+  }
+  try {
+    const result = await notify.saveSubscription(supabase, req.user.id, sub);
+    if (result.error) return res.status(400).json({ error: "Invalid subscription." });
+    logEvent("optin_accepted", req.user.id, { source: "push" });
+    res.status(201).json({ ok: true });
+  } catch (_) {
+    res.status(500).json({ error: "Failed to save subscription." });
+  }
+}));
+
+app.post("/api/push/unsubscribe", pushLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const endpoint = String((req.body && req.body.endpoint) || "");
+  if (!endpoint) return res.status(400).json({ error: "Invalid subscription." });
+  try {
+    await notify.removeSubscription(supabase, req.user.id, endpoint);
+    res.json({ ok: true });
+  } catch (_) {
+    res.status(500).json({ error: "Failed to remove subscription." });
+  }
+}));
+
+
+// Client analytics/logging endpoint (limited event types)
+const clientLogLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
+app.post("/api/log-event", clientLogLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const eventType = String((req.body && req.body.event_type) || "");
+  const allowed = new Set(["optin_shown", "optin_accepted", "notification_clicked"]);
+  if (!allowed.has(eventType)) return res.status(400).json({ error: "Invalid event." });
+  const metadata = (req.body && typeof req.body.metadata === "object" && req.body.metadata) ? req.body.metadata : {};
+  // sanitize metadata (small, no message text)
+  const safe = {};
+  for (const [k,v] of Object.entries(metadata).slice(0, 10)) {
+    if (typeof v === "string") safe[k] = v.slice(0, 80);
+    else if (typeof v === "number" || typeof v === "boolean") safe[k] = v;
+  }
+  logEvent(eventType, req.user.id, safe);
+  res.json({ ok: true });
+}));
+
+app.post("/api/notifications/seen", pushLimiter, requireAuth, asyncHandler(async (req, res) => {
+  try {
+    await notify.markSeen(supabase, req.user.id, { force: true });
+    res.json({ ok: true });
+  } catch (_) {
+    res.status(500).json({ error: "Failed." });
+  }
+}));
+
+// Call push notify: client calls when inviting a peer who appears offline.
+app.post("/api/call/notify", callNotifyLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const to = String((req.body && req.body.to) || "");
+  if (!to || to === req.user.id || to.length > 100) return res.status(400).json({ error: "Invalid request." });
+  try {
+    // confirm target exists
+    const { data: target } = await supabase.from("profiles").select("id").eq("id", to).maybeSingle();
+    if (!target) return res.status(404).json({ error: "Not found." });
+    // fire-and-forget
+    notify.notifyIncomingCall(supabase, logEvent, to, req.author).catch(() => {});
+    res.json({ ok: true });
+  } catch (_) {
+    res.status(500).json({ error: "Failed to send notification." });
+  }
+}));
+
 app.get("/api/posts", getLimiter, requireAuth, asyncHandler(async (req, res) => {
   try {
+    // throttled last_seen_at update (also resets ignored digests on write)
+    markSeenThrottled(req.user.id);
     const rawLimit = Number.parseInt(req.query.limit, 10);
     const limit = Number.isFinite(rawLimit) && rawLimit > 0
       ? Math.min(rawLimit, MAX_PAGE_SIZE)
@@ -661,6 +827,8 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
     }
 
     broadcast("post-created", newPost);
+    // fire-and-forget push notifications (mentions/messages)
+    notify.notifyNewPost(supabase, logEvent, newPost, req.author).catch(() => {});
     res.status(201).json(newPost);
 
   } catch (err) {
@@ -690,13 +858,28 @@ app.delete("/api/posts/:id", requireAuth, asyncHandler(async (req, res) => {
   if (row.author_id && row.author_id !== req.user.id) {
     return res.status(403).json({ error: "You can only erase your own posts." });
   }
+
+  // Capture file names before soft-delete so we can remove the objects.
+  const { data: fileRows, error: fileErr } = await supabase
+    .from("post_files")
+    .select("file_name")
+    .eq("post_id", id);
+  if (fileErr) return res.status(500).json({ error: "Failed to delete post." });
+
   const { error: softErr } = await supabase
     .from("posts")
     .update({ deleted_at: new Date().toISOString(), hidden_from_user: true })
     .eq("id", id);
   if (softErr) return res.status(500).json({ error: "Failed to delete post." });
 
-  logEvent("message_deleted", req.user.id, { id, soft: true });
+  // Best-effort storage cleanup: the post is already hidden/deleted.
+  const names = (fileRows || []).map(f => f.file_name).filter(Boolean);
+  if (names.length) {
+    const { error: rmErr } = await supabase.storage.from(STORAGE_BUCKET).remove(names);
+    if (rmErr) console.error("Storage remove failed:", rmErr.message);
+  }
+
+  logEvent("message_deleted", req.user.id, { id, soft: true, files_removed: names.length });
   broadcast("post-deleted", { id });
   res.status(204).end();
 }));
@@ -748,29 +931,45 @@ app.use((err, req, res, next) => {
 });
 
 // ── Start ─────────────────────────────────────────────────────
+// -- Start ------------------------------------------------------
 // Bind first, initialise second. Schema + storage setup touches Postgres and
 // Storage over the network, and on a free-tier instance that can take longer
 // than the platform's health-check window. Listening immediately keeps the
-// process healthy through a slow (or hanging) init; API routes already gate
-// on `ready` and answer 503 until initialisation finishes.
+// process healthy through a slow (or hanging) init; /health and API routes
+// report readiness so monitors and clients can retry.
 app.listen(PORT, () => {
-  console.log(`\n✦  Walltap running → http://localhost:${PORT}`);
-  console.log(`   Backend       → Supabase ${SUPABASE_URL ? "configured" : "(not configured)"}\n`);
+  console.log(`
+   Walltap running -> http://localhost:${PORT}`);
+  console.log(`   Backend       -> Supabase ${SUPABASE_URL ? "configured" : "(not configured)"}`);
 });
 
 async function main() {
   if (MISSING.length) {
-    console.warn(`\n⚠  Missing environment variables: ${MISSING.join(", ")}`);
-    console.warn("   The UI will load, but the API returns 503 until they are set.\n");
+    console.warn(`
+   Missing environment variables: ${MISSING.join(", ")}`);
+    console.warn("   The UI will load, but /health and the API return 503 until they are set.\n");
     return;
   }
-  try {
-    await initSchema();
-    await ensureBucket();
-    connectRealtime();
-    ready = true;
-  } catch (err) {
-    console.error(`\n⚠  Startup check failed: ${err.message}\n`);
+  let attempt = 0;
+  let delay = STARTUP_RETRY_MS;
+  for (;;) {
+    attempt += 1;
+    try {
+      await initSchema();
+      await ensureBucket();
+      connectRealtime();
+      ready = true;
+      notify.startDigestJob(supabase, logEvent);
+      console.log(`   Ready         -> yes (attempt ${attempt})\n`);
+      return;
+    } catch (err) {
+      ready = false;
+      const msg = err instanceof Error ? (err.stack || err.message) : String(err);
+      console.error(`   Startup check failed (attempt ${attempt}): ${msg}`);
+      console.error(`   Retrying in ${Math.round(delay / 1000)}s...`);
+      await new Promise((r) => setTimeout(r, delay));
+      delay = Math.min(Math.round(delay * 1.5), STARTUP_RETRY_MAX_MS);
+    }
   }
 }
 

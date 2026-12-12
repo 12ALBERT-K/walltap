@@ -55,6 +55,27 @@ const dropOverlay = document.getElementById("drop-overlay");
 const recStatus   = document.getElementById("rec-status");
 const recTime     = document.getElementById("rec-time");
 
+const notifyBtn        = document.getElementById("notify-btn");
+const notifyBadge      = document.getElementById("notify-badge");
+const notifyModal      = document.getElementById("notify-modal");
+const notifyClose      = document.getElementById("notify-close");
+const notifySave       = document.getElementById("notify-save");
+const notifyEnablePush = document.getElementById("notify-enable-push");
+const notifyModalMsg   = document.getElementById("notify-modal-msg");
+const prefMessages     = document.getElementById("pref-messages");
+const prefMentions     = document.getElementById("pref-mentions");
+const prefCalls        = document.getElementById("pref-calls");
+const prefDigest       = document.getElementById("pref-digest");
+const prefQuietStart   = document.getElementById("pref-quiet-start");
+const prefQuietEnd     = document.getElementById("pref-quiet-end");
+const notifyOptin      = document.getElementById("notify-optin");
+const notifyOptinEnable= document.getElementById("notify-optin-enable");
+const notifyOptinLater = document.getElementById("notify-optin-later");
+const installPromptEl  = document.getElementById("install-prompt");
+const installPromptBtn = document.getElementById("install-prompt-btn");
+const installPromptLater = document.getElementById("install-prompt-later");
+const installPromptText = document.getElementById("install-prompt-text");
+
 const onlineBar       = document.getElementById("online-bar");
 const onlineList      = document.getElementById("online-list");
 const incomingCall    = document.getElementById("incoming-call");
@@ -79,6 +100,14 @@ let accessToken = null;      // current Supabase access token
 let isLogin     = true;
 let realtime    = null;
 let attachments = [];
+
+// Notifications state
+let unreadCount = 0;
+let notifPrefs = { messages:true, mentions:true, calls:true, digest:true, quiet_start:null, quiet_end:null, tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
+let pushSubscription = null;
+let deferredInstallPrompt = null;
+let firstPostSentThisSession = false;
+
 let recorder    = null;
 let recChunks   = [];
 let recMime     = "";
@@ -291,7 +320,7 @@ function createPostElement(post) {
   if (post.text) {
     const textEl = document.createElement("p");
     textEl.classList.add("post-text");
-    textEl.textContent = post.text;
+    textEl.innerHTML = renderPostText(post.text);
     bubble.appendChild(textEl);
   }
 
@@ -567,6 +596,10 @@ async function submitPost() {
 
     const newPost = await parseJsonSafe(res);
     localIds.add(newPost.id);
+    if (!firstPostSentThisSession) {
+      firstPostSentThisSession = true;
+      setTimeout(showOptinPrompt, 600);
+    }
 
     if (!feed.querySelector(`[data-id="${newPost.id}"]`)) {
       const section = createPostElement(newPost);
@@ -980,6 +1013,285 @@ function showSignInOverlay() {
   showSignInForm();
 }
 
+
+function notifTz() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch (_) { return "UTC"; }
+}
+
+function setUnread(n) {
+  unreadCount = Math.max(0, n|0);
+  if (notifyBadge) {
+    notifyBadge.textContent = String(unreadCount);
+    notifyBadge.style.display = unreadCount > 0 ? "" : "none";
+  }
+  document.title = unreadCount > 0 ? "(" + unreadCount + ") Walltap" : "Walltap";
+  if (navigator.setAppBadge) {
+    if (unreadCount > 0) navigator.setAppBadge(unreadCount).catch(() => {});
+    else if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
+  }
+}
+
+function clearUnread() { setUnread(0); }
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c]));
+}
+
+function renderPostText(text) {
+  // escape then highlight @mentions
+  const safe = escapeHtml(text || "");
+  return safe.replace(/(^|\s)@([a-zA-Z0-9._-]{1,40})\b/g, (m, lead, name) => {
+    return lead + '<span class="mention">@' + name + '</span>';
+  });
+}
+
+function fillQuietHourSelects() {
+  if (!prefQuietStart || !prefQuietEnd) return;
+  const makeOpts = (sel, allowEmpty) => {
+    sel.innerHTML = "";
+    if (allowEmpty) {
+      const o = document.createElement("option");
+      o.value = ""; o.textContent = "Off";
+      sel.appendChild(o);
+    }
+    for (let h=0; h<24; h++) {
+      const o = document.createElement("option");
+      o.value = String(h);
+      o.textContent = String(h).padStart(2,"0") + ":00";
+      sel.appendChild(o);
+    }
+  };
+  makeOpts(prefQuietStart, true);
+  makeOpts(prefQuietEnd, true);
+}
+
+function applyPrefsToForm(p) {
+  if (!p) return;
+  notifPrefs = { ...notifPrefs, ...p };
+  if (prefMessages) prefMessages.checked = !!notifPrefs.messages;
+  if (prefMentions) prefMentions.checked = !!notifPrefs.mentions;
+  if (prefCalls) prefCalls.checked = !!notifPrefs.calls;
+  if (prefDigest) prefDigest.checked = !!notifPrefs.digest;
+  if (prefQuietStart) prefQuietStart.value = (notifPrefs.quiet_start === null || notifPrefs.quiet_start === undefined) ? "" : String(notifPrefs.quiet_start);
+  if (prefQuietEnd) prefQuietEnd.value = (notifPrefs.quiet_end === null || notifPrefs.quiet_end === undefined) ? "" : String(notifPrefs.quiet_end);
+}
+
+async function loadNotificationPrefs() {
+  try {
+    const res = await apiFetch("/api/notification-prefs");
+    if (!res.ok) return;
+    const data = await parseJsonSafe(res);
+    if (data && data.prefs) applyPrefsToForm(data.prefs);
+  } catch (_) {}
+}
+
+async function saveNotificationPrefs() {
+  const body = {
+    messages: !!prefMessages?.checked,
+    mentions: !!prefMentions?.checked,
+    calls: !!prefCalls?.checked,
+    digest: !!prefDigest?.checked,
+    quiet_start: prefQuietStart && prefQuietStart.value !== "" ? Number(prefQuietStart.value) : null,
+    quiet_end: prefQuietEnd && prefQuietEnd.value !== "" ? Number(prefQuietEnd.value) : null,
+    tz: notifTz()
+  };
+  try {
+    const res = await apiFetch("/api/notification-prefs", { method:"PUT", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body) });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) throw new Error((data && data.error) || "Could not save.");
+    if (data && data.prefs) applyPrefsToForm(data.prefs);
+    if (notifyModalMsg) notifyModalMsg.textContent = "Saved.";
+    setTimeout(() => { if (notifyModalMsg) notifyModalMsg.textContent = ""; }, 1500);
+  } catch (err) {
+    if (notifyModalMsg) notifyModalMsg.textContent = err.message || "Could not save.";
+  }
+}
+
+function openNotifyModal() {
+  if (!notifyModal) return;
+  notifyModal.style.display = "flex";
+  notifyModal.setAttribute("aria-hidden", "false");
+  if (notifyModalMsg) notifyModalMsg.textContent = "";
+  loadNotificationPrefs();
+}
+function closeNotifyModal() {
+  if (!notifyModal) return;
+  notifyModal.style.display = "none";
+  notifyModal.setAttribute("aria-hidden", "true");
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; ++i) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+async function ensureServiceWorker() {
+  if (!("serviceWorker" in navigator)) return null;
+  try {
+    const reg = await navigator.serviceWorker.register("/sw.js");
+    return reg;
+  } catch (_) { return null; }
+}
+
+async function getExistingPushSubscription() {
+  const reg = await ensureServiceWorker();
+  if (!reg || !reg.pushManager) return null;
+  try { return await reg.pushManager.getSubscription(); } catch (_) { return null; }
+}
+
+async function enablePushNotifications(source) {
+  if (!("Notification" in window) || !("serviceWorker" in navigator)) {
+    showToast("Notifications are not supported on this browser.");
+    return false;
+  }
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") {
+    showToast("Notification permission was not granted.");
+    return false;
+  }
+  const reg = await ensureServiceWorker();
+  if (!reg) { showToast("Could not enable notifications."); return false; }
+  try {
+    const keyRes = await apiFetch("/api/push/key");
+    if (!keyRes.ok) { showToast("Push is not configured on this server."); return false; }
+    const { key } = await parseJsonSafe(keyRes);
+    if (!key) { showToast("Push is not configured on this server."); return false; }
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(key) });
+    }
+    pushSubscription = sub;
+    const saveRes = await apiFetch("/api/push/subscribe", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ subscription: sub.toJSON ? sub.toJSON() : sub })
+    });
+    if (!saveRes.ok) { showToast("Could not save notification subscription."); return false; }
+    logEvent("optin_accepted", { source: source || "settings" });
+    showToast("Notifications enabled.");
+    return true;
+  } catch (err) {
+    console.warn("enablePushNotifications failed:", err);
+    showToast("Could not enable notifications.");
+    return false;
+  }
+}
+
+function shouldShowOptinPrompt() {
+  try {
+    if (!("Notification" in window)) return false;
+    if (Notification.permission === "granted" || Notification.permission === "denied") return false;
+    const until = Number(localStorage.getItem("walltap_optin_later_until") || "0");
+    if (until && Date.now() < until) return false;
+    return true;
+  } catch (_) { return false; }
+}
+
+function showOptinPrompt() {
+  if (!notifyOptin || !shouldShowOptinPrompt()) return;
+  notifyOptin.style.display = "flex";
+  apiFetch("/api/log-event", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ event_type:"optin_shown", metadata:{ source:"first_message" } }) }).catch(() => {});
+}
+function hideOptinPrompt() { if (notifyOptin) notifyOptin.style.display = "none"; }
+
+function rememberOptinLater() {
+  try { localStorage.setItem("walltap_optin_later_until", String(Date.now() + 7 * 24 * 60 * 60 * 1000)); } catch (_) {}
+}
+
+function trackVisitAndMaybeInstall() {
+  try {
+    const n = Number(localStorage.getItem("walltap_visits") || "0") + 1;
+    localStorage.setItem("walltap_visits", String(n));
+    return n;
+  } catch (_) { return 1; }
+}
+
+function isIos() {
+  return /iphone|ipad|ipod/i.test(navigator.userAgent);
+}
+function isStandalone() {
+  return window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+}
+
+function maybeShowInstallPrompt() {
+  if (!installPromptEl || isStandalone()) return;
+  const visits = Number((() => { try { return localStorage.getItem("walltap_visits") || "0"; } catch(_) { return "0"; } })());
+  const laterUntil = Number((() => { try { return localStorage.getItem("walltap_install_later_until") || "0"; } catch(_) { return "0"; } })());
+  if (laterUntil && Date.now() < laterUntil) return;
+  if (visits < 2) return;
+  if (isIos()) {
+    if (installPromptText) installPromptText.textContent = "On iPhone/iPad: tap Share, then Add to Home Screen to get notifications.";
+    if (installPromptBtn) installPromptBtn.style.display = "none";
+    installPromptEl.style.display = "flex";
+    return;
+  }
+  if (deferredInstallPrompt) {
+    if (installPromptBtn) installPromptBtn.style.display = "";
+    installPromptEl.style.display = "flex";
+  }
+}
+
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  maybeShowInstallPrompt();
+});
+
+async function handleInstallClick() {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  try { await deferredInstallPrompt.userChoice; } catch (_) {}
+  deferredInstallPrompt = null;
+  if (installPromptEl) installPromptEl.style.display = "none";
+}
+
+function hideInstallPrompt() {
+  if (installPromptEl) installPromptEl.style.display = "none";
+  try { localStorage.setItem("walltap_install_later_until", String(Date.now() + 7 * 24 * 60 * 60 * 1000)); } catch (_) {}
+}
+
+function handleVisibilityForUnread() {
+  if (document.visibilityState === "visible") {
+    clearUnread();
+    apiFetch("/api/notifications/seen", { method:"POST" }).catch(() => {});
+  }
+}
+
+function handleNotificationClickFromUrl() {
+  try {
+    const p = new URLSearchParams(location.search);
+    const n = p.get("n");
+    if (n) {
+      logEvent("notification_clicked", { type: String(n).slice(0, 40) });
+      p.delete("n");
+      const q = p.toString();
+      history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + location.hash);
+    }
+  } catch (_) {}
+}
+
+function initNotifications() {
+  fillQuietHourSelects();
+  if (notifyBtn) notifyBtn.addEventListener("click", openNotifyModal);
+  if (notifyClose) notifyClose.addEventListener("click", closeNotifyModal);
+  if (notifyModal) notifyModal.addEventListener("click", (e) => { if (e.target === notifyModal) closeNotifyModal(); });
+  if (notifySave) notifySave.addEventListener("click", saveNotificationPrefs);
+  if (notifyEnablePush) notifyEnablePush.addEventListener("click", () => enablePushNotifications("settings"));
+  if (notifyOptinEnable) notifyOptinEnable.addEventListener("click", async () => { hideOptinPrompt(); await enablePushNotifications("optin"); });
+  if (notifyOptinLater) notifyOptinLater.addEventListener("click", () => { rememberOptinLater(); hideOptinPrompt(); });
+  if (installPromptBtn) installPromptBtn.addEventListener("click", handleInstallClick);
+  if (installPromptLater) installPromptLater.addEventListener("click", hideInstallPrompt);
+  document.addEventListener("visibilitychange", handleVisibilityForUnread);
+  window.addEventListener("focus", () => { clearUnread(); apiFetch("/api/notifications/seen", { method:"POST" }).catch(() => {}); });
+  handleNotificationClickFromUrl();
+  ensureServiceWorker();
+  trackVisitAndMaybeInstall();
+  setTimeout(maybeShowInstallPrompt, 1500);
+}
+
 async function checkAuth() {
   if (!supabase) {
     authOverlay.classList.remove("hidden");
@@ -1173,6 +1485,9 @@ function connectRealtime() {
       if (feed.querySelector(`[data-id="${payload.id}"]`)) return;
       const section = createPostElement(payload);
       appendPost(section);
+      if (document.visibilityState !== "visible") {
+        setUnread(unreadCount + 1);
+      }
     })
     .on("broadcast", { event: "post-deleted" }, ({ payload }) => {
       if (localIds.has(payload.id)) { localIds.delete(payload.id); return; }
@@ -1354,6 +1669,13 @@ async function startCall(peerId, peerName) {
     fromUser: { id: currentUserId, name: currentUser },
     mode: "video"
   });
+  // If callee is not online in presence, ask server to send push (TTL 30s)
+  try {
+    const peers = typeof currentPresencePeers === "function" ? currentPresencePeers() : new Set();
+    if (!peers.has(peerId)) {
+      apiFetch("/api/call/notify", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ to: peerId }) }).catch(() => {});
+    }
+  } catch (_) {}
 
   showActiveCall(peerName, "Ringing…");
   attachLocalVideo();
@@ -1817,5 +2139,6 @@ syncHeaderHeight();
 syncAuthToggle();
 updateSendBtn();
 if (isRecoveryLink) enterRecoveryMode();
+initNotifications();
 checkAuth();
 })();

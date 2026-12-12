@@ -646,6 +646,32 @@
       box-shadow: 0 8px 30px rgba(0,0,0,0.3);
     }
 
+
+    /* -- NOTIFICATIONS --------------------------------------- */
+    .notify-badge { position:absolute; top:-2px; right:-2px; min-width:18px; height:18px; padding:0 4px; border-radius:999px; background:#dc322f; color:#fff; font-size:10px; line-height:18px; text-align:center; font-weight:700; }
+    .notify-modal { position:fixed; inset:0; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; z-index:400; padding:16px; }
+    .notify-modal-card { width:min(420px,100%); background:var(--base02); color:var(--base1); border:1px solid var(--border); border-radius:12px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,.35); }
+    .notify-modal-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; }
+    .notify-modal-head h2 { font-size:1.1rem; margin:0; }
+    .notify-close { background:transparent; border:none; color:var(--base1); font-size:1.4rem; cursor:pointer; }
+    .notify-modal-sub { color:var(--base0); font-size:.9rem; margin:0 0 12px; }
+    .notify-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid rgba(147,161,161,.12); font-size:.95rem; }
+    .notify-row input { width:18px; height:18px; accent-color: var(--cyan); }
+    .notify-quiet { padding:10px 0; }
+    .notify-quiet-label { font-size:.95rem; margin-bottom:8px; }
+    .notify-quiet-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .notify-quiet-controls select { background:#002b36; color:var(--base1); border:1px solid var(--border); border-radius:8px; padding:8px; }
+    .notify-quiet-note { color:var(--base0); font-size:.8rem; margin-top:6px; }
+    .notify-modal-msg { min-height:1.2em; font-size:.85rem; color:var(--base1); margin-top:8px; }
+    .notify-modal-actions, .notify-optin-actions { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }
+    .notify-save { background:var(--cyan); color:#002b36; border:none; border-radius:8px; padding:10px 14px; font-weight:700; cursor:pointer; }
+    .notify-secondary { background:transparent; color:var(--base1); border:1px solid var(--border); border-radius:8px; padding:10px 14px; cursor:pointer; }
+    .notify-optin { position:fixed; left:16px; right:16px; bottom:calc(var(--tray-h) + 16px); display:flex; justify-content:center; z-index:350; pointer-events:none; }
+    .notify-optin-card { width:min(420px,100%); background:var(--base02); color:var(--base1); border:1px solid var(--border); border-radius:12px; padding:14px; box-shadow:0 10px 30px rgba(0,0,0,.35); pointer-events:auto; }
+    .notify-optin-title { font-weight:700; margin-bottom:4px; }
+    .notify-optin-text { color:var(--base0); font-size:.9rem; }
+    .mention { color:#2aa198; font-weight:700; }
+    @media (max-width: 600px) { .notify-optin { bottom:calc(var(--tray-h) + 10px); left:10px; right:10px; } }
     /* -- TOAST NOTIFICATION ---------------------------------- */
     #toast {
       position: fixed;
@@ -1055,6 +1081,13 @@
       <h1>Walltap</h1>
       <p><span class="online-dot"></span>online — public board</p>
     </div>
+    <button id="notify-btn" class="logout-btn" title="Notifications" aria-label="Notifications" style="display:none; position:relative;">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 7h18s-3 0-3-7"/>
+        <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+      </svg>
+      <span id="notify-badge" class="notify-badge" style="display:none;">0</span>
+    </button>
     <span class="header-user" id="header-user"></span>
     <button class="logout-btn" id="logout-btn" title="Sign out" aria-label="Log out">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1248,6 +1281,58 @@
   </div>
 </div>
 
+
+<!-- Notification settings modal -->
+<div id="notify-modal" class="notify-modal" style="display:none;" aria-hidden="true">
+  <div class="notify-modal-card" role="dialog" aria-modal="true" aria-labelledby="notify-modal-title">
+    <div class="notify-modal-head">
+      <h2 id="notify-modal-title">Notifications</h2>
+      <button id="notify-close" class="notify-close" aria-label="Close" type="button">x</button>
+    </div>
+    <p class="notify-modal-sub">Choose what brings you back. No spam.</p>
+    <label class="notify-row"><span>New messages</span><input type="checkbox" id="pref-messages"></label>
+    <label class="notify-row"><span>Mentions (@you)</span><input type="checkbox" id="pref-mentions"></label>
+    <label class="notify-row"><span>Incoming calls</span><input type="checkbox" id="pref-calls"></label>
+    <label class="notify-row"><span>Daily digest</span><input type="checkbox" id="pref-digest"></label>
+    <div class="notify-quiet">
+      <div class="notify-quiet-label">Quiet hours</div>
+      <div class="notify-quiet-controls">
+        <select id="pref-quiet-start" aria-label="Quiet hours start"></select>
+        <span>to</span>
+        <select id="pref-quiet-end" aria-label="Quiet hours end"></select>
+      </div>
+      <div class="notify-quiet-note">Uses your device time zone.</div>
+    </div>
+    <div id="notify-modal-msg" class="notify-modal-msg"></div>
+    <div class="notify-modal-actions">
+      <button id="notify-save" class="notify-save" type="button">Save</button>
+      <button id="notify-enable-push" class="notify-secondary" type="button">Enable push</button>
+    </div>
+  </div>
+</div>
+
+<!-- Smart opt-in prompt -->
+<div id="notify-optin" class="notify-optin" style="display:none;">
+  <div class="notify-optin-card">
+    <div class="notify-optin-title">Get notified when people reply?</div>
+    <div class="notify-optin-text">Only the important stuff. You control it.</div>
+    <div class="notify-optin-actions">
+      <button id="notify-optin-enable" class="notify-save" type="button">Enable</button>
+      <button id="notify-optin-later" class="notify-secondary" type="button">Not now</button>
+    </div>
+  </div>
+</div>
+
+<div id="install-prompt" class="notify-optin" style="display:none;">
+  <div class="notify-optin-card">
+    <div class="notify-optin-title">Install Walltap</div>
+    <div id="install-prompt-text" class="notify-optin-text">Add it to your home screen for faster access and notifications.</div>
+    <div class="notify-optin-actions">
+      <button id="install-prompt-btn" class="notify-save" type="button">Install</button>
+      <button id="install-prompt-later" class="notify-secondary" type="button">Not now</button>
+    </div>
+  </div>
+</div>
 <!-- Toast notification for errors -->
 <div id="toast"></div>
 

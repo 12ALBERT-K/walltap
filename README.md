@@ -175,3 +175,70 @@ See `walltap-admin/README.md`. It is its own repo, deployed on Netlify, with
 the functions gated by server-side admin checks.
 
 More detail in [`ROADMAP.md`](ROADMAP.md).
+
+## Environment variables
+
+```.env
+# Required
+SUPABASE_URL=...
+SUPABASE_ANON_KEY=...
+SUPABASE_SERVICE_ROLE_KEY=...
+DATABASE_URL=...                 # session-pooler (port 5432) or direct
+
+# Optional
+PORT=3000
+MAX_FILE_SIZE_MB=15
+MAX_FILES=5
+STORAGE_BUCKET=uploads
+SIGNED_URL_TTL_SECONDS=60        # default 60s; client refreshes on demand
+DB_SCHEMA_LOCK_KEY=918273645     # advisory lock for schema boot
+
+# Web Push (optional, for engagement notifications)
+VAPID_PUBLIC_KEY=...
+VAPID_PRIVATE_KEY=...
+VAPID_SUBJECT=mailto:admin@example.com
+```
+
+`SUPABASE_SERVICE_ROLE_KEY` and `DATABASE_URL` are server-only. Never expose
+them to the browser or the admin dashboard.
+
+## Engagement notifications
+
+The existing notification system was extended (not rewritten) with opt-in
+controls and background delivery that is safe for Render free-tier sleep:
+
+- **Prefs:** `notification_prefs` table (RLS enabled, service-role only) with
+  `GET/PUT /api/notification-prefs`. Settings modal (bell icon) controls
+  messages, @mentions, calls, daily digest, and quiet hours (browser time zone).
+- **@Mentions:** `@username` tokens in post text are detected (case-insensitive,
+  existing usernames only). Mentioned users get a high-priority notification even
+  if message notifications are off. Mentions are highlighted in the feed.
+- **Batching:** per-user in-memory queue batches bursts for ~8s into one
+  notification (one tag per type). Author never notified for own post. Users seen
+  in the last 60s are skipped. DB timestamps remain the source of truth.
+- **Offline call push:** when a callee is not present in realtime presence, the
+  caller triggers `POST /api/call/notify` and the server sends a high-urgency
+  call push (TTL 30s) if the callee has call notifications enabled.
+- **Badge:** service worker + page update the app badge / title count for unseen
+  activity; cleared on focus/visibility.
+- **Digest:** an in-process 15-minute job sends at most one digest/day when a user
+  has been away >= 24h and there are new posts since `last_seen_at`, outside
+  quiet hours. `ignored_digests` increments on each digest and resets on visit;
+  digests stop after 3 ignored until the user returns. `last_seen_at` is
+  throttled (5 min) from authenticated feed requests and reset on explicit visit.
+- **Smart opt-in:** no prompt on load. After the first message is sent, show an
+  enable prompt ("Not now" silences for 7 days). Install prompt appears after the
+  2nd visit (iOS shows Add-to-Home-Screen hint). Notification click is logged via
+  `?n=` and opens/focuses the app.
+- **Analytics:** uses existing `events`/logEvent: `notification_sent`,
+  `digest_sent`, `optin_shown`, `optin_accepted`, `notification_clicked`.
+- **Cleanup:** push subscriptions removed on 404/410; capped at 10 per user;
+  `notification_prefs.user_id` cascades on user delete.
+
+Manual steps:
+- Generate VAPID keys (`npx web-push generate-vapid-keys`) and set
+  `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` in Render env.
+- The `push_subscriptions` and `notification_prefs` tables are created by the
+  idempotent schema boot on deploy/startup (no manual SQL needed).
+- Push requires HTTPS and a supported browser; iOS web push requires the app to be
+  added to Home Screen.
