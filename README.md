@@ -176,6 +176,15 @@ the functions gated by server-side admin checks.
 
 More detail in [`ROADMAP.md`](ROADMAP.md).
 
+## Rooms
+
+- The **Public board** is the default room (`posts.room_id` is `NULL`).
+- Signed-in users can create a private room and share its invite code/link. Joining happens only when someone submits the invite code/link (with confirmation for invite links).
+- Once joined, a member can switch between Public and their rooms freely; room content is only returned to members (non-member/missing room returns the same 404).
+- Room posts use a content-free realtime signal (`room-activity`) on the existing private `board` channel; clients fetch the post via a membership-checked endpoint.
+- Owners can rotate the invite code, remove members, or delete the room. Deleting/closing a room soft-deletes its posts and moves files to `deleted/`.
+- Room schema is created by `ensureSchema()` on server start (service-role only: `rooms`, `room_members`, `posts.room_id`).
+
 ## Environment variables
 
 ```.env

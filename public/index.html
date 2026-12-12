@@ -671,6 +671,22 @@
     .notify-optin-title { font-weight:700; margin-bottom:4px; }
     .notify-optin-text { color:var(--base0); font-size:.9rem; }
     .mention { color:#2aa198; font-weight:700; }
+    /* -- ROOMS ----------------------------------------------- */
+    .rooms-bar { position:sticky; top:var(--header-h); z-index:46; display:flex; align-items:center; gap:.4rem; padding:.4rem 1rem; background:rgba(7,54,66,.94); backdrop-filter:blur(4px); border-bottom:1px solid var(--border); }
+    .rooms-scroll { display:flex; gap:.4rem; flex:1; min-width:0; overflow-x:auto; scrollbar-width:none; }
+    .rooms-scroll::-webkit-scrollbar { display:none; }
+    .room-chip,.room-tool { flex:0 0 auto; display:inline-flex; align-items:center; gap:.35rem; padding:.3rem .75rem; font:inherit; font-size:.82rem; font-weight:600; color:var(--base1); background:transparent; border:1px solid var(--border); border-radius:999px; cursor:pointer; white-space:nowrap; }
+    .room-chip:hover,.room-tool:hover { background:rgba(255,255,255,.07); }
+    .room-chip.active { color:#fff; background:var(--cyan); border-color:var(--cyan); }
+    .room-chip-name { max-width:14ch; overflow:hidden; text-overflow:ellipsis; }
+    .room-badge { min-width:1.2rem; padding:0 .3rem; font-size:.7rem; line-height:1.2rem; text-align:center; color:#fff; background:#cb4b16; border-radius:999px; }
+    .room-tool { padding:.3rem .65rem; font-size:1rem; line-height:1; }
+    .room-input { width:100%; margin-top:6px; padding:10px; background:#002b36; color:var(--base1); border:1px solid var(--border); border-radius:8px; font:inherit; }
+    .room-code { margin-top:6px; padding:10px; background:#002b36; color:var(--base2); border:1px solid var(--border); border-radius:8px; font-family:monospace; word-break:break-all; }
+    .room-members { margin-top:8px; max-height:180px; overflow:auto; }
+    .room-member { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid rgba(147,161,161,.12); font-size:.9rem; }
+    .room-member .tag { color:var(--base0); font-size:.75rem; margin-left:.35rem; }
+    .room-member button { background:transparent; color:#dc322f; border:1px solid #dc322f; border-radius:6px; padding:2px 8px; cursor:pointer; font:inherit; font-size:.75rem; }
     @media (max-width: 600px) { .notify-optin { bottom:calc(var(--tray-h) + 10px); left:10px; right:10px; } }
     /* -- TOAST NOTIFICATION ---------------------------------- */
     #toast {
@@ -1079,7 +1095,7 @@
     <div class="header-avatar" aria-hidden="true"><img src="logo.png" alt="" /></div>
     <div class="header-meta">
       <h1>Walltap</h1>
-      <p><span class="online-dot"></span>online — public board</p>
+      <p><span class="online-dot"></span><span id="board-subtitle">online - public board</span></p>
     </div>
     <button id="notify-btn" class="logout-btn" title="Notifications" aria-label="Notifications" style="display:none; position:relative;">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1097,6 +1113,13 @@
       </svg>
     </button>
   </header>
+
+  <!-- ROOMS -->
+  <nav id="rooms-bar" class="rooms-bar" aria-label="Rooms">
+    <div class="rooms-scroll" id="rooms-scroll"></div>
+    <button type="button" class="room-tool" id="rooms-add-btn" title="Create or join a room" aria-label="Create or join a room">+</button>
+    <button type="button" class="room-tool" id="room-info-btn" title="Room details" aria-label="Room details" style="display:none;">&#8942;</button>
+  </nav>
 
   <div class="board-body">
 
@@ -1281,6 +1304,48 @@
   </div>
 </div>
 
+
+<!-- Create / join room -->
+<div id="rooms-overlay" class="notify-modal" style="display:none;" aria-hidden="true">
+  <div class="notify-modal-card" role="dialog" aria-modal="true" aria-labelledby="rooms-title">
+    <div class="notify-modal-head">
+      <h2 id="rooms-title">Rooms</h2>
+      <button id="rooms-close" class="notify-close" aria-label="Close" type="button">x</button>
+    </div>
+    <p class="notify-modal-sub">Rooms are private groups. Only people with the invite code can read or post.</p>
+    <label class="notify-quiet-label" for="room-name-input">Create a room</label>
+    <input id="room-name-input" class="room-input" type="text" maxlength="40" placeholder="Room name" autocomplete="off" />
+    <div class="notify-modal-actions"><button id="room-create-btn" class="notify-save" type="button">Create room</button></div>
+    <div class="notify-quiet-label" style="margin-top:12px;">Join with invite code</div>
+    <input id="room-code-input" class="room-input" type="text" maxlength="20" placeholder="Invite code" autocomplete="off" autocapitalize="characters" spellcheck="false" />
+    <div class="notify-modal-actions"><button id="room-join-btn" class="notify-secondary" type="button">Join room</button></div>
+    <div id="rooms-error" class="notify-modal-msg"></div>
+  </div>
+</div>
+
+<!-- Room info -->
+<div id="roominfo-overlay" class="notify-modal" style="display:none;" aria-hidden="true">
+  <div class="notify-modal-card" role="dialog" aria-modal="true" aria-labelledby="roominfo-title">
+    <div class="notify-modal-head">
+      <h2 id="roominfo-title">Room</h2>
+      <button id="roominfo-close" class="notify-close" aria-label="Close" type="button">x</button>
+    </div>
+    <p class="notify-modal-sub">Share the invite link/code. Only members can see this room.</p>
+    <div class="notify-quiet-label">Invite code</div>
+    <div id="roominfo-code" class="room-code"></div>
+    <div class="notify-modal-actions">
+      <button id="roominfo-copy" class="notify-save" type="button">Copy invite link</button>
+    </div>
+    <div class="notify-quiet-label" style="margin-top:12px;">Members</div>
+    <div id="roominfo-members" class="room-members"></div>
+    <div class="notify-modal-actions">
+      <button id="roominfo-rotate" class="notify-secondary" type="button" style="display:none;">New invite code</button>
+      <button id="roominfo-leave" class="notify-secondary" type="button">Leave room</button>
+      <button id="roominfo-delete" class="notify-secondary" type="button" style="display:none;color:#dc322f;border-color:#dc322f;">Delete room</button>
+    </div>
+    <div id="roominfo-error" class="notify-modal-msg"></div>
+  </div>
+</div>
 
 <!-- Notification settings modal -->
 <div id="notify-modal" class="notify-modal" style="display:none;" aria-hidden="true">

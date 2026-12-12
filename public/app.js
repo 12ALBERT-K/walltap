@@ -76,6 +76,28 @@ const installPromptBtn = document.getElementById("install-prompt-btn");
 const installPromptLater = document.getElementById("install-prompt-later");
 const installPromptText = document.getElementById("install-prompt-text");
 
+const boardSubtitle = document.getElementById("board-subtitle");
+const roomsScroll = document.getElementById("rooms-scroll");
+const roomsAddBtn = document.getElementById("rooms-add-btn");
+const roomInfoBtn = document.getElementById("room-info-btn");
+const roomsOverlay = document.getElementById("rooms-overlay");
+const roomNameInput = document.getElementById("room-name-input");
+const roomCreateBtn = document.getElementById("room-create-btn");
+const roomCodeInput = document.getElementById("room-code-input");
+const roomJoinBtn = document.getElementById("room-join-btn");
+const roomsError = document.getElementById("rooms-error");
+const roomsClose = document.getElementById("rooms-close");
+const roomInfoOverlay = document.getElementById("roominfo-overlay");
+const roomInfoTitle = document.getElementById("roominfo-title");
+const roomInfoCode = document.getElementById("roominfo-code");
+const roomInfoCopy = document.getElementById("roominfo-copy");
+const roomInfoMembers = document.getElementById("roominfo-members");
+const roomInfoRotate = document.getElementById("roominfo-rotate");
+const roomInfoLeave = document.getElementById("roominfo-leave");
+const roomInfoDelete = document.getElementById("roominfo-delete");
+const roomInfoError = document.getElementById("roominfo-error");
+const roomInfoClose = document.getElementById("roominfo-close");
+
 const onlineBar       = document.getElementById("online-bar");
 const onlineList      = document.getElementById("online-list");
 const incomingCall    = document.getElementById("incoming-call");
@@ -107,6 +129,14 @@ let notifPrefs = { messages:true, mentions:true, calls:true, digest:true, quiet_
 let pushSubscription = null;
 let deferredInstallPrompt = null;
 let firstPostSentThisSession = false;
+
+// Rooms state
+let currentRoomId = null; // null = public board
+let myRooms = [];
+let publicUnread = 0;
+let feedEpoch = 0;
+let roomInfoOpen = false;
+let lastReadPing = 0;
 
 let recorder    = null;
 let recChunks   = [];
@@ -500,13 +530,17 @@ function syncOlderControl() {
 }
 
 async function loadPosts() {
+  const epoch = feedEpoch;
+  const roomId = currentRoomId;
   try {
-    const res = await apiFetch(`/api/posts?limit=${PAGE_SIZE}`);
+    const res = await apiFetch(`/api/posts?limit=${PAGE_SIZE}${roomQuery()}`);
+    if (epoch !== feedEpoch) return;
     if (!res.ok) {
       const { error } = await parseJsonSafe(res);
       throw new Error(error || `Server error ${res.status}`);
     }
     const posts = await parseJsonSafe(res);
+    if (epoch !== feedEpoch) return;
 
     posts.forEach(post => {
       if (feed.querySelector(`[data-id="${post.id}"]`)) return;
@@ -518,10 +552,11 @@ async function loadPosts() {
     rebuildDecorations();
     syncEmptyState();
     scrollToBottom(false);
+    if (roomId && document.visibilityState === "visible") markRoomReadSoon(roomId);
 
   } catch (err) {
     console.error("loadPosts failed:", err);
-    showToast("Could not load posts — is the server running?");
+    if (epoch === feedEpoch) showToast("Could not load posts - is the server running?");
   }
 }
 
@@ -529,16 +564,19 @@ async function loadOlderPosts() {
   if (loadingOlder || !hasOlderPosts) return;
   const oldest = feed.querySelector("section.post");
   if (!oldest) return;
+  const epoch = feedEpoch;
+  const roomId = currentRoomId;
 
   loadingOlder = true;
   loadOlderBtn.disabled = true;
-  loadOlderBtn.textContent = "Loading…";
+  loadOlderBtn.textContent = "Loading...";
 
   try {
     const before = Number(oldest.dataset.ts);
-    const res = await apiFetch(`/api/posts?limit=${PAGE_SIZE}&before=${before}`);
+    const res = await apiFetch(`/api/posts?limit=${PAGE_SIZE}&before=${before}${roomQuery()}`);
     if (!res.ok) throw new Error(`Server error ${res.status}`);
     const posts = await parseJsonSafe(res);
+    if (epoch !== feedEpoch || roomId !== currentRoomId) return;
 
     const fresh = posts.filter(post => !feed.querySelector(`[data-id="${post.id}"]`));
     // Keep the viewport anchored: prepending shifts everything down by the new
@@ -560,7 +598,7 @@ async function loadOlderPosts() {
 
   } catch (err) {
     console.error("loadOlderPosts failed:", err);
-    showToast("Could not load older posts.");
+    if (epoch === feedEpoch) showToast("Could not load older posts.");
   } finally {
     loadingOlder = false;
     loadOlderBtn.disabled = false;
@@ -587,7 +625,7 @@ async function submitPost() {
     if (text) formData.append("text", text);
     attachments.forEach(file => formData.append("files", file));
 
-    const res = await apiFetch("/api/posts", { method: "POST", body: formData });
+    const res = await apiFetch(`/api/posts${currentRoomId ? "?room="+encodeURIComponent(currentRoomId) : ""}`, { method: "POST", body: formData });
 
     if (!res.ok) {
       const { error } = await parseJsonSafe(res);
@@ -833,6 +871,277 @@ function startRecUi() {
   }, 1000);
 }
 
+
+// ============================================================
+//  Rooms
+// ============================================================
+function roomById(id) { return myRooms.find(r => r.id === id) || null; }
+function currentRoom() { return currentRoomId ? roomById(currentRoomId) : null; }
+function roomQuery() { return currentRoomId ? `&room=${encodeURIComponent(currentRoomId)}` : ""; }
+function canModerateHere() { const r = currentRoom(); return !!(r && r.role === "owner"); }
+function inviteLink(room) { return `${location.origin}/?join=${room.inviteCode}`; }
+
+function renderRoomsBar() {
+  if (!roomsScroll) return;
+  roomsScroll.textContent = "";
+  const makeChip = (label, active, badge, onClick) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "room-chip" + (active ? " active" : "");
+    const t = document.createElement("span");
+    t.className = "room-chip-name";
+    t.textContent = label;
+    b.appendChild(t);
+    if (badge > 0) {
+      const n = document.createElement("span");
+      n.className = "room-badge";
+      n.textContent = badge > 99 ? "99+" : String(badge);
+      b.appendChild(n);
+    }
+    b.addEventListener("click", onClick);
+    return b;
+  };
+  roomsScroll.appendChild(makeChip("Public board", currentRoomId === null, currentRoomId === null ? 0 : publicUnread, () => switchRoom(null)));
+  for (const r of myRooms) {
+    roomsScroll.appendChild(makeChip(r.name, r.id === currentRoomId, r.id === currentRoomId ? 0 : (r.unread || 0), () => switchRoom(r.id)));
+  }
+  if (roomInfoBtn) roomInfoBtn.style.display = currentRoomId ? "" : "none";
+  const rm = currentRoom();
+  if (boardSubtitle) boardSubtitle.textContent = rm ? `online - ${rm.name}` : "online - public board";
+  if (feedEmpty) {
+    feedEmpty.textContent = rm ? "No messages in this room yet. Say hello." : "The board is clean. Write the first thing.";
+  }
+}
+
+function clearFeed() {
+  [...feed.children].forEach(el => { if (el.id !== "feed-empty") el.remove(); });
+  hasOlderPosts = false;
+  syncOlderControl();
+  syncEmptyState();
+}
+
+async function loadRooms() {
+  try {
+    const res = await apiFetch("/api/rooms");
+    if (res.ok) {
+      const data = await parseJsonSafe(res);
+      myRooms = (data && Array.isArray(data.rooms)) ? data.rooms : [];
+      if (currentRoomId && !roomById(currentRoomId)) {
+        currentRoomId = null; feedEpoch++; clearFeed(); loadPosts();
+      }
+    }
+  } catch (_) {}
+  renderRoomsBar();
+}
+
+function markRoomRead(roomId) {
+  apiFetch(`/api/rooms/${roomId}/read`, { method: "POST" }).catch(() => {});
+}
+function markRoomReadSoon(roomId) {
+  const now = Date.now();
+  if (now - lastReadPing < 5000) return;
+  lastReadPing = now;
+  markRoomRead(roomId);
+}
+
+async function switchRoom(roomId) {
+  if (roomId === currentRoomId) return;
+  if (currentRoomId) markRoomRead(currentRoomId);
+  currentRoomId = roomId;
+  feedEpoch++;
+  clearFeed();
+  if (roomId) { const r = roomById(roomId); if (r) r.unread = 0; markRoomRead(roomId); }
+  else publicUnread = 0;
+  renderRoomsBar();
+  await loadPosts();
+}
+
+function openRoomsModal() {
+  if (roomsError) roomsError.textContent = "";
+  if (roomsOverlay) roomsOverlay.style.display = "flex";
+  if (roomNameInput) roomNameInput.focus();
+}
+function closeRoomsModal() { if (roomsOverlay) roomsOverlay.style.display = "none"; }
+function closeRoomInfo() { if (roomInfoOverlay) roomInfoOverlay.style.display = "none"; roomInfoOpen = false; }
+
+async function createRoom() {
+  const name = (roomNameInput?.value || "").trim();
+  if (name.length < 2) { if (roomsError) roomsError.textContent = "Room name must be 2-40 characters."; return; }
+  roomCreateBtn.disabled = true; roomsError.textContent = "";
+  try {
+    const res = await apiFetch("/api/rooms", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ name }) });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) { roomsError.textContent = (data && data.error) || "Could not create the room."; return; }
+    myRooms.push(data.room);
+    roomNameInput.value = "";
+    closeRoomsModal();
+    await switchRoom(data.room.id);
+    openRoomInfo();
+  } catch (_) { roomsError.textContent = "Could not create the room."; }
+  finally { roomCreateBtn.disabled = false; }
+}
+
+async function joinRoom(code, fromLink) {
+  const clean = String(code || "").trim();
+  if (!clean) { if (roomsError) roomsError.textContent = "Enter an invite code."; return; }
+  roomJoinBtn.disabled = true; if (roomsError) roomsError.textContent = "";
+  try {
+    const res = await apiFetch("/api/rooms/join", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ code: clean }) });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) {
+      const msg = (data && data.error) || "Could not join the room.";
+      if (fromLink) showToast(msg); else if (roomsError) roomsError.textContent = msg;
+      return;
+    }
+    const existing = myRooms.find(r => r.id === data.room.id);
+    if (existing) Object.assign(existing, data.room); else myRooms.push(data.room);
+    if (roomCodeInput) roomCodeInput.value = "";
+    closeRoomsModal();
+    await switchRoom(data.room.id);
+    showToast(`Joined ${data.room.name}.`);
+  } catch (_) {
+    const msg = "Could not join the room.";
+    if (fromLink) showToast(msg); else if (roomsError) roomsError.textContent = msg;
+  } finally { roomJoinBtn.disabled = false; }
+}
+
+async function handleDeepLinks() {
+  const p = new URLSearchParams(location.search);
+  const code = p.get("join");
+  const room = p.get("room");
+  if (!code && !room) return;
+  // keep ?n= handled already? we removed n earlier; preserve none
+  p.delete("join"); p.delete("room");
+  const q = p.toString();
+  history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + location.hash);
+  if (code) {
+    if (confirm("Join the room from this invite link?")) await joinRoom(code, true);
+  } else if (room && roomById(room)) {
+    await switchRoom(room);
+  }
+}
+
+async function openRoomInfo() {
+  const r = currentRoom();
+  if (!r) return;
+  roomInfoTitle.textContent = r.name;
+  roomInfoCode.textContent = r.inviteCode || "";
+  roomInfoRotate.style.display = r.role === "owner" ? "" : "none";
+  roomInfoDelete.style.display = r.role === "owner" ? "" : "none";
+  roomInfoError.textContent = "";
+  roomInfoCopy.textContent = "Copy invite link";
+  roomInfoOverlay.style.display = "flex";
+  roomInfoOpen = true;
+  await refreshRoomMembers();
+}
+
+async function refreshRoomMembers() {
+  const r = currentRoom(); if (!r) return;
+  try {
+    const res = await apiFetch(`/api/rooms/${r.id}/members`);
+    if (!res.ok) return;
+    const data = await parseJsonSafe(res);
+    roomInfoMembers.textContent = "";
+    for (const m of ((data && data.members) || [])) {
+      const row = document.createElement("div");
+      row.className = "room-member";
+      const left = document.createElement("span");
+      left.textContent = m.name || "member";
+      if (m.role === "owner") { const tag=document.createElement("span"); tag.className="tag"; tag.textContent="owner"; left.appendChild(tag); }
+      row.appendChild(left);
+      if (r.role === "owner" && m.userId !== currentUserId) {
+        const btn = document.createElement("button");
+        btn.type="button"; btn.textContent="Remove";
+        btn.addEventListener("click", async () => {
+          if (!confirm(`Remove ${m.name} from ${r.name}?`)) return;
+          const rr = await apiFetch(`/api/rooms/${r.id}/kick`, { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ userId: m.userId }) });
+          if (rr.ok) refreshRoomMembers(); else showToast("Could not remove member.");
+        });
+        row.appendChild(btn);
+      }
+      roomInfoMembers.appendChild(row);
+    }
+  } catch (_) {}
+}
+
+async function rotateInvite() {
+  const r = currentRoom(); if (!r) return;
+  if (!confirm("Make a new invite code? The old code/link will stop working.")) return;
+  const res = await apiFetch(`/api/rooms/${r.id}/rotate-code`, { method:"POST" });
+  const data = await parseJsonSafe(res);
+  if (!res.ok) { roomInfoError.textContent = (data && data.error) || "Could not change code."; return; }
+  r.inviteCode = data.inviteCode;
+  roomInfoCode.textContent = r.inviteCode;
+}
+
+async function leaveCurrentRoom() {
+  const r = currentRoom(); if (!r) return;
+  if (!confirm(`Leave ${r.name}?`)) return;
+  const res = await apiFetch(`/api/rooms/${r.id}/leave`, { method:"POST" });
+  if (!res.ok) { roomInfoError.textContent = "Could not leave room."; return; }
+  myRooms = myRooms.filter(x => x.id !== r.id);
+  closeRoomInfo();
+  currentRoomId = null; feedEpoch++; clearFeed(); renderRoomsBar(); await loadPosts();
+  showToast(`You left ${r.name}.`);
+}
+
+async function deleteCurrentRoom() {
+  const r = currentRoom(); if (!r) return;
+  if (!confirm(`Delete ${r.name} for everyone? Its messages will be erased.`)) return;
+  const res = await apiFetch(`/api/rooms/${r.id}`, { method:"DELETE" });
+  if (!res.ok) { roomInfoError.textContent = "Could not delete room."; return; }
+  myRooms = myRooms.filter(x => x.id !== r.id);
+  closeRoomInfo();
+  currentRoomId = null; feedEpoch++; clearFeed(); renderRoomsBar(); await loadPosts();
+  showToast(`${r.name} was deleted.`);
+}
+
+function dropRoom(roomId, message) {
+  const was = roomById(roomId);
+  myRooms = myRooms.filter(r => r.id !== roomId);
+  if (currentRoomId === roomId) { currentRoomId = null; feedEpoch++; clearFeed(); loadPosts(); }
+  closeRoomInfo();
+  renderRoomsBar();
+  if (message || was) showToast(message || `You left ${was ? was.name : "the room"}.`);
+}
+
+async function handleRoomActivity(payload) {
+  if (!payload || !payload.roomId) return;
+  const room = roomById(payload.roomId);
+  if (payload.kind === "kicked") {
+    if (room && payload.userId === currentUserId) dropRoom(payload.roomId, `You were removed from ${room.name}.`);
+    return;
+  }
+  if (!room) return;
+  if (payload.kind === "created") {
+    if (localIds.has(payload.postId)) { localIds.delete(payload.postId); return; }
+    if (payload.roomId !== currentRoomId) {
+      room.unread = Math.min(99, (room.unread || 0) + 1);
+      renderRoomsBar();
+      return;
+    }
+    if (feed.querySelector(`[data-id="${payload.postId}"]`)) return;
+    const epoch = feedEpoch;
+    try {
+      const res = await apiFetch(`/api/posts/${payload.postId}`);
+      if (!res.ok) return;
+      const post = await parseJsonSafe(res);
+      if (epoch !== feedEpoch || currentRoomId !== payload.roomId) return;
+      appendPost(createPostElement(post));
+      if (document.visibilityState === "visible") markRoomReadSoon(payload.roomId);
+    } catch (_) {}
+  } else if (payload.kind === "deleted") {
+    if (payload.roomId !== currentRoomId) return;
+    const section = feed.querySelector(`[data-id="${payload.postId}"]`);
+    if (section) { section.classList.add("erasing"); setTimeout(() => { section.remove(); rebuildDecorations(); syncEmptyState(); }, 230); }
+  } else if (payload.kind === "room-deleted") {
+    dropRoom(payload.roomId, `${room.name} was deleted.`);
+  } else if (payload.kind === "owner-changed" || payload.kind === "member-joined") {
+    loadRooms();
+    if (roomInfoOpen && currentRoomId === payload.roomId) refreshRoomMembers();
+  }
+}
+
 function clearRecUi() {
   micBtn.classList.remove("recording");
   if (recTimer) { clearInterval(recTimer); recTimer = null; }
@@ -1002,7 +1311,9 @@ function enterRecoveryMode() {
 function enterApp() {
   authOverlay.classList.add("hidden");
   headerUser.textContent = currentUser || "";
+  renderRoomsBar();
   loadPosts();
+  loadRooms().then(() => handleDeepLinks());
   connectRealtime();
   connectCalls();
   logEvent("page_view");
@@ -1481,6 +1792,7 @@ function connectRealtime() {
   realtime = supabase
     .channel("board", { config: { private: true } })
     .on("broadcast", { event: "post-created" }, ({ payload }) => {
+      if (currentRoomId) { publicUnread = Math.min(99, publicUnread + 1); renderRoomsBar(); return; }
       if (localIds.has(payload.id)) { localIds.delete(payload.id); return; }
       if (feed.querySelector(`[data-id="${payload.id}"]`)) return;
       const section = createPostElement(payload);
@@ -1490,11 +1802,15 @@ function connectRealtime() {
       }
     })
     .on("broadcast", { event: "post-deleted" }, ({ payload }) => {
+      if (currentRoomId) return;
       if (localIds.has(payload.id)) { localIds.delete(payload.id); return; }
       const section = feed.querySelector(`[data-id="${payload.id}"]`);
       if (!section) return;
       section.classList.add("erasing");
-      setTimeout(() => { section.remove(); syncEmptyState(); }, 230);
+      setTimeout(() => { section.remove(); rebuildDecorations(); syncEmptyState(); }, 230);
+    })
+    .on("broadcast", { event: "room-activity" }, ({ payload }) => {
+      handleRoomActivity(payload);
     })
     .subscribe((status) => {
       if (status === "CHANNEL_ERROR") console.error("Realtime channel error.");
@@ -2142,3 +2458,28 @@ if (isRecoveryLink) enterRecoveryMode();
 initNotifications();
 checkAuth();
 })();
+
+
+// Rooms UI wiring
+if (roomsAddBtn) roomsAddBtn.addEventListener('click', openRoomsModal);
+if (roomsClose) roomsClose.addEventListener('click', closeRoomsModal);
+if (roomsOverlay) roomsOverlay.addEventListener('click', (e) => { if (e.target === roomsOverlay) closeRoomsModal(); });
+if (roomCreateBtn) roomCreateBtn.addEventListener('click', createRoom);
+if (roomNameInput) roomNameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); createRoom(); } });
+if (roomJoinBtn) roomJoinBtn.addEventListener('click', () => joinRoom(roomCodeInput ? roomCodeInput.value : '', false));
+if (roomCodeInput) roomCodeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); joinRoom(roomCodeInput.value, false); } });
+if (roomInfoBtn) roomInfoBtn.addEventListener('click', openRoomInfo);
+if (roomInfoClose) roomInfoClose.addEventListener('click', closeRoomInfo);
+if (roomInfoOverlay) roomInfoOverlay.addEventListener('click', (e) => { if (e.target === roomInfoOverlay) closeRoomInfo(); });
+if (roomInfoCopy) roomInfoCopy.addEventListener('click', async () => {
+  const r = currentRoom(); if (!r) return;
+  const link = inviteLink(r);
+  try { await navigator.clipboard.writeText(link); roomInfoCopy.textContent = 'Copied!'; setTimeout(()=>{ roomInfoCopy.textContent='Copy invite link'; }, 1200); }
+  catch (_) { prompt('Copy invite link:', link); }
+});
+if (roomInfoRotate) roomInfoRotate.addEventListener('click', rotateInvite);
+if (roomInfoLeave) roomInfoLeave.addEventListener('click', leaveCurrentRoom);
+if (roomInfoDelete) roomInfoDelete.addEventListener('click', deleteCurrentRoom);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && currentRoomId) markRoomReadSoon(currentRoomId);
+});

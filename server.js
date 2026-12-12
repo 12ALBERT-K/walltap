@@ -88,6 +88,33 @@ const SCHEMA_SQL = `
   ALTER TABLE posts ENABLE ROW LEVEL SECURITY;
   ALTER TABLE post_files ENABLE ROW LEVEL SECURITY;
 
+  -- rooms (groups): members-only conversations next to the public board.
+  -- Posts with room_id NULL are the public board (unchanged). Service-role only:
+  -- RLS on with no policies/grants for public roles.
+  CREATE TABLE IF NOT EXISTS rooms (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    name        text NOT NULL CHECK (char_length(name) BETWEEN 2 AND 40),
+    owner_id    uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    invite_code text NOT NULL UNIQUE,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    deleted_at  timestamptz
+  );
+  CREATE TABLE IF NOT EXISTS room_members (
+    room_id      uuid NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    user_id      uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    role         text NOT NULL DEFAULT 'member' CHECK (role IN ('owner','member')),
+    joined_at    timestamptz NOT NULL DEFAULT now(),
+    last_read_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (room_id, user_id)
+  );
+  CREATE INDEX IF NOT EXISTS room_members_user_idx ON room_members(user_id);
+  ALTER TABLE rooms ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE room_members ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.rooms FROM anon, authenticated;
+  REVOKE ALL ON public.room_members FROM anon, authenticated;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS room_id uuid REFERENCES rooms(id) ON DELETE CASCADE;
+  CREATE INDEX IF NOT EXISTS posts_room_ts_idx ON posts(room_id, timestamp DESC);
+
   -- profiles: app-specific fields on top of auth.users.
   -- A trigger keeps it in sync with new signups automatically.
   CREATE TABLE IF NOT EXISTS profiles (
@@ -205,7 +232,7 @@ const SCHEMA_SQL = `
   -- posts policies are DROP+CREATE so definition changes (e.g. soft-delete
   -- visibility) apply on every boot without manual migration.
   DROP POLICY IF EXISTS "posts readable by authenticated" ON posts;
-  CREATE POLICY "posts readable by authenticated" ON posts FOR SELECT USING (auth.role() = 'authenticated' AND deleted_at IS NULL);
+  CREATE POLICY "posts readable by authenticated" ON posts FOR SELECT USING (auth.role() = 'authenticated' AND deleted_at IS NULL AND room_id IS NULL);
   DROP POLICY IF EXISTS "posts insert own" ON posts;
   -- author_id must be present and owned: the old "author_id IS NULL OR ..." form
   -- let an UNAUTHENTICATED caller insert posts with a null author, because
@@ -535,6 +562,49 @@ async function logEvent(event_type, user_id, metadata = {}) {
 }
 
 // ── Post helpers ──────────────────────────────────────────────
+// -- Rooms: membership helpers --------------------------------
+const MAX_ROOMS_PER_USER = 30;
+const MAX_MEMBERS        = 200;
+const UUID_RE            = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INVITE_ALPHABET    = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+function newInviteCode() {
+  let c = "";
+  for (let i = 0; i < 10; i++) c += INVITE_ALPHABET[crypto.randomInt(INVITE_ALPHABET.length)];
+  return c;
+}
+function cleanRoomName(v) {
+  return String(v || "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
+}
+const normInvite = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+async function membershipOf(roomId, userId) {
+  if (!UUID_RE.test(String(roomId || ""))) return null;
+  const { data: m, error } = await supabase
+    .from("room_members").select("room_id, role, last_read_at")
+    .eq("room_id", roomId).eq("user_id", userId).maybeSingle();
+  if (error || !m) return null;
+  const { data: room } = await supabase
+    .from("rooms").select("id, name, owner_id, invite_code")
+    .eq("id", roomId).is("deleted_at", null).maybeSingle();
+  if (!room) return null;
+  return { ...m, room };
+}
+
+async function moveFilesAway(postIds) {
+  if (!postIds || !postIds.length) return;
+  try {
+    const { data: fRows } = await supabase.from("post_files").select("file_name").in("post_id", postIds);
+    const names = (fRows || []).map(f => f.file_name).filter(Boolean);
+    await Promise.all(names.map(async (name) => {
+      const { error } = await supabase.storage.from(STORAGE_BUCKET).move(name, `deleted/${name}`);
+      if (error) console.error("move deleted file failed:", error.message);
+    }));
+  } catch (err) {
+    console.error("moving attachments failed:", err.message);
+  }
+}
+
 async function rowToPost(row, files = []) {
   const urls = await Promise.all(files.map(f => signUrl(f.file_name)));
   return {
@@ -542,6 +612,7 @@ async function rowToPost(row, files = []) {
     text:      row.text,
     author:    row.author,
     authorId:  row.author_id,
+    roomId:    row.room_id || null,
     timestamp: row.timestamp,
     files:     files.map((f, i) => ({
       filename: f.file_name,
@@ -683,6 +754,199 @@ app.post("/api/call/notify", callNotifyLimiter, requireAuth, asyncHandler(async 
   }
 }));
 
+
+// -- Rooms (groups) ----------------------------------------------------------
+// Anyone signed in can create a room and share its invite code; only members can
+// read or post. "Not a member" and "no such room" return the same 404.
+const roomLimiter = rateLimit({ windowMs: 60 * 1000, max: 40 });
+const joinLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
+
+async function roomSummary(roomRow, member, userId) {
+  const since = member.last_read_at ? Date.parse(member.last_read_at) : 0;
+  const { count } = await supabase
+    .from("posts").select("id", { count: "exact", head: true })
+    .eq("room_id", roomRow.id).is("deleted_at", null).neq("author_id", userId).gt("timestamp", since);
+  return {
+    id: roomRow.id,
+    name: roomRow.name,
+    role: member.role,
+    inviteCode: roomRow.invite_code,
+    unread: Math.min(count || 0, 99)
+  };
+}
+
+app.get("/api/rooms", getLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const { data: mem, error } = await supabase
+    .from("room_members").select("room_id, role, last_read_at").eq("user_id", req.user.id);
+  if (error) return res.status(500).json({ error: "Could not load rooms." });
+  if (!mem || !mem.length) return res.json({ rooms: [] });
+  const { data: rooms, error: rErr } = await supabase
+    .from("rooms").select("id, name, owner_id, invite_code, created_at")
+    .in("id", mem.map(m => m.room_id)).is("deleted_at", null);
+  if (rErr) return res.status(500).json({ error: "Could not load rooms." });
+  const byId = new Map(mem.map(m => [m.room_id, m]));
+  const out = await Promise.all((rooms || []).map(r => roomSummary(r, byId.get(r.id), req.user.id)));
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  res.json({ rooms: out });
+}));
+
+app.post("/api/rooms", roomLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const name = cleanRoomName((req.body || {}).name);
+  if (name.length < 2 || name.length > 40) {
+    return res.status(400).json({ error: "Room name must be 2-40 characters." });
+  }
+  const { count } = await supabase
+    .from("room_members").select("room_id", { count: "exact", head: true }).eq("user_id", req.user.id);
+  if ((count || 0) >= MAX_ROOMS_PER_USER) {
+    return res.status(409).json({ error: "You can be in at most " + MAX_ROOMS_PER_USER + " rooms." });
+  }
+  let room = null;
+  for (let i = 0; i < 5 && !room; i++) {
+    const { data, error } = await supabase
+      .from("rooms").insert({ name, owner_id: req.user.id, invite_code: newInviteCode() }).select().single();
+    if (!error) room = data;
+    else if (error.code !== "23505") return res.status(500).json({ error: "Could not create the room." });
+  }
+  if (!room) return res.status(500).json({ error: "Could not create the room." });
+  const { error: mErr } = await supabase
+    .from("room_members").insert({ room_id: room.id, user_id: req.user.id, role: "owner" });
+  if (mErr) {
+    await supabase.from("rooms").delete().eq("id", room.id);
+    return res.status(500).json({ error: "Could not create the room." });
+  }
+  logEvent("room_created", req.user.id, { room_id: room.id });
+  res.status(201).json({ room: { id: room.id, name: room.name, role: "owner", inviteCode: room.invite_code, unread: 0 } });
+}));
+
+app.post("/api/rooms/join", joinLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const BAD = "That invite code isn't valid.";
+  const code = normInvite((req.body || {}).code);
+  if (code.length !== 10) return res.status(404).json({ error: BAD });
+  const { data: room } = await supabase
+    .from("rooms").select("id, name, owner_id, invite_code").eq("invite_code", code).is("deleted_at", null).maybeSingle();
+  if (!room) return res.status(404).json({ error: BAD });
+
+  const existing = await membershipOf(room.id, req.user.id);
+  if (existing) return res.json({ room: await roomSummary(room, existing, req.user.id) });
+
+  const { count: members } = await supabase
+    .from("room_members").select("user_id", { count: "exact", head: true }).eq("room_id", room.id);
+  if ((members || 0) >= MAX_MEMBERS) return res.status(409).json({ error: "This room is full." });
+  const { count: mine } = await supabase
+    .from("room_members").select("room_id", { count: "exact", head: true }).eq("user_id", req.user.id);
+  if ((mine || 0) >= MAX_ROOMS_PER_USER) {
+    return res.status(409).json({ error: "You can be in at most " + MAX_ROOMS_PER_USER + " rooms." });
+  }
+  const { error } = await supabase
+    .from("room_members").insert({ room_id: room.id, user_id: req.user.id, role: "member" });
+  if (error) return res.status(500).json({ error: "Could not join the room." });
+  logEvent("room_joined", req.user.id, { room_id: room.id });
+  broadcast("room-activity", { roomId: room.id, kind: "member-joined" });
+  res.json({ room: { id: room.id, name: room.name, role: "member", inviteCode: room.invite_code, unread: 0 } });
+}));
+
+app.get("/api/rooms/:id/members", getLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  const { data: rows, error } = await supabase
+    .from("room_members").select("user_id, role, joined_at").eq("room_id", req.params.id).order("joined_at", { ascending: true });
+  if (error) return res.status(500).json({ error: "Could not load members." });
+  const ids = (rows || []).map(r => r.user_id);
+  const { data: profs } = ids.length ? await supabase.from("profiles").select("id, username").in("id", ids) : { data: [] };
+  const names = new Map((profs || []).map(p => [p.id, p.username]));
+  res.json({
+    members: (rows || []).map(r => ({ userId: r.user_id, name: names.get(r.user_id) || "member", role: r.role })),
+    you: req.user.id
+  });
+}));
+
+app.post("/api/rooms/:id/read", getLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  await supabase.from("room_members").update({ last_read_at: new Date().toISOString() })
+    .eq("room_id", req.params.id).eq("user_id", req.user.id);
+  res.status(204).end();
+}));
+
+app.post("/api/rooms/:id/rotate-code", roomLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  if (me.role !== "owner") return res.status(403).json({ error: "Only the room owner can do that." });
+  for (let i = 0; i < 5; i++) {
+    const code = newInviteCode();
+    const { error } = await supabase.from("rooms").update({ invite_code: code }).eq("id", req.params.id);
+    if (!error) return res.json({ inviteCode: code });
+    if (error.code !== "23505") break;
+  }
+  res.status(500).json({ error: "Could not change the invite code." });
+}));
+
+app.post("/api/rooms/:id/kick", roomLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  if (me.role !== "owner") return res.status(403).json({ error: "Only the room owner can do that." });
+  const target = String((req.body || {}).userId || "");
+  if (!UUID_RE.test(target) || target === req.user.id) return res.status(400).json({ error: "Invalid member." });
+  await supabase.from("room_members").delete().eq("room_id", req.params.id).eq("user_id", target);
+  broadcast("room-activity", { roomId: req.params.id, kind: "kicked", userId: target });
+  res.status(204).end();
+}));
+
+async function closeRoom(roomId) {
+  await supabase.from("rooms").update({ deleted_at: new Date().toISOString() }).eq("id", roomId);
+  const { data: posts } = await supabase
+    .from("posts").select("id").eq("room_id", roomId).is("deleted_at", null).limit(5000);
+  const ids = (posts || []).map(p => p.id);
+  if (ids.length) {
+    await supabase.from("posts").update({ deleted_at: new Date().toISOString(), hidden_from_user: true }).in("id", ids);
+    await moveFilesAway(ids);
+  }
+  // Clean up memberships so deleted rooms don't count toward caps / linger.
+  await supabase.from("room_members").delete().eq("room_id", roomId);
+  broadcast("room-activity", { roomId, kind: "room-deleted" });
+}
+
+app.post("/api/rooms/:id/leave", roomLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  await supabase.from("room_members").delete().eq("room_id", req.params.id).eq("user_id", req.user.id);
+  if (me.role === "owner") {
+    const { data: next } = await supabase
+      .from("room_members").select("user_id").eq("room_id", req.params.id).order("joined_at", { ascending: true }).limit(1);
+    if (next && next.length) {
+      await supabase.from("room_members").update({ role: "owner" }).eq("room_id", req.params.id).eq("user_id", next[0].user_id);
+      await supabase.from("rooms").update({ owner_id: next[0].user_id }).eq("id", req.params.id);
+      broadcast("room-activity", { roomId: req.params.id, kind: "owner-changed" });
+    } else {
+      await closeRoom(req.params.id);
+    }
+  }
+  logEvent("room_left", req.user.id, { room_id: req.params.id });
+  res.status(204).end();
+}));
+
+app.delete("/api/rooms/:id", roomLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  if (me.role !== "owner") return res.status(403).json({ error: "Only the room owner can do that." });
+  await closeRoom(req.params.id);
+  logEvent("room_deleted", req.user.id, { room_id: req.params.id });
+  res.status(204).end();
+}));
+
+// Membership-checked post fetch (used by room realtime signals).
+app.get("/api/posts/:id", getLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const { data: row } = await supabase
+    .from("posts").select("*").eq("id", req.params.id).is("deleted_at", null).maybeSingle();
+  if (!row) return res.status(404).json({ error: "Post not found." });
+  if (row.room_id && !(await membershipOf(row.room_id, req.user.id))) {
+    return res.status(404).json({ error: "Post not found." });
+  }
+  const files = await fetchFilesByPost([row.id]);
+  res.json(await rowToPost(row, files.get(row.id) || []));
+}));
+
+
 app.get("/api/posts", getLimiter, requireAuth, asyncHandler(async (req, res) => {
   try {
     // throttled last_seen_at update (also resets ignored digests on write)
@@ -695,12 +959,21 @@ app.get("/api/posts", getLimiter, requireAuth, asyncHandler(async (req, res) => 
     const before = Number.parseInt(req.query.before, 10);
     const hasBefore = Number.isFinite(before) && before > 0;
 
+    
+
+    // ?room=<id> reads a room the caller belongs to; no room = public board.
+    const roomId = req.query.room ? String(req.query.room) : null;
+    if (roomId && !(await membershipOf(roomId, req.user.id))) {
+      return res.status(404).json({ error: "Room not found." });
+    }
+
     let q = supabase
       .from("posts")
       .select("*")
       .is("deleted_at", null)
       .order("timestamp", { ascending: false })
       .limit(limit);
+    q = roomId ? q.eq("room_id", roomId) : q.is("room_id", null);
     if (hasBefore) q = q.lt("timestamp", before);
 
     const { data: rows, error: postErr } = await q;
@@ -727,12 +1000,19 @@ app.post("/api/posts/refresh-files", refreshLimiter, requireAuth, asyncHandler(a
       : [];
     if (!ids.length) return res.json({ files: [] });
 
-    const { data: rows, error: postErr } = await supabase
+    const { data: found, error: postErr } = await supabase
       .from("posts")
-      .select("id")
+      .select("id, room_id")
       .in("id", ids)
       .is("deleted_at", null);
     if (postErr) throw postErr;
+    const roomIds = [...new Set((found || []).map(r => r.room_id).filter(Boolean))];
+    const allowed = new Set();
+    if (roomIds.length) {
+      const { data: mine } = await supabase.from("room_members").select("room_id").eq("user_id", req.user.id).in("room_id", roomIds);
+      (mine || []).forEach(m => allowed.add(m.room_id));
+    }
+    const rows = (found || []).filter(r => !r.room_id || allowed.has(r.room_id));
     if (!rows.length) return res.json({ files: [] });
 
     const { data: fileRows, error: fileErr } = await supabase
@@ -757,6 +1037,13 @@ app.post("/api/posts/refresh-files", refreshLimiter, requireAuth, asyncHandler(a
 app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES), asyncHandler(async (req, res) => {
   const text  = (req.body.text || "").trim();
   const files = req.files || [];
+  const roomId = (req.body.room ? String(req.body.room) : (req.query.room ? String(req.query.room) : null));
+  let roomName = null;
+  if (roomId) {
+    const m = await membershipOf(roomId, req.user.id);
+    if (!m) return res.status(404).json({ error: "Room not found." });
+    roomName = m.room.name;
+  }
 
   if (!text && files.length === 0) {
     return res.status(400).json({ error: "Post text or a file is required." });
@@ -786,6 +1073,7 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       text,
       author:    req.author,
       author_id: req.user.id,
+      room_id:   roomId,
       timestamp
     });
     if (postErr) throw postErr;
@@ -817,6 +1105,7 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       text,
       author:    req.author,
       authorId:  req.user.id,
+      roomId,
       timestamp,
       files:     fileOuts.map((f, i) => ({ ...f, url: urls[i] || "" }))
     };
@@ -826,9 +1115,12 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       logEvent("file_uploaded", req.user.id, { id, file_count: files.length });
     }
 
-    broadcast("post-created", newPost);
+    // Public board: full payload. Rooms: content-free signal only (shared channel).
+    if (roomId) broadcast("room-activity", { roomId, postId: id, kind: "created" });
+    else        broadcast("post-created", newPost);
     // fire-and-forget push notifications (mentions/messages)
-    notify.notifyNewPost(supabase, logEvent, newPost, req.author).catch(() => {});
+    const roomName = (roomId && room) ? room.name : null;
+    notify.notifyNewPost(supabase, logEvent, newPost, req.author, { roomId, roomName }).catch(() => {});
     res.status(201).json(newPost);
 
   } catch (err) {
@@ -855,16 +1147,15 @@ app.delete("/api/posts/:id", requireAuth, asyncHandler(async (req, res) => {
     .maybeSingle();
   if (getErr) return res.status(500).json({ error: "Failed to delete post." });
   if (!row)   return res.status(404).json({ error: "Post not found." });
-  if (row.author_id && row.author_id !== req.user.id) {
+    let isRoomOwner = false;
+  if (row.room_id) {
+    const m = await membershipOf(row.room_id, req.user.id);
+    if (!m) return res.status(404).json({ error: "Post not found." });
+    isRoomOwner = m.role === "owner";
+  }
+  if (row.author_id && row.author_id !== req.user.id && !isRoomOwner) {
     return res.status(403).json({ error: "You can only erase your own posts." });
   }
-
-  // Capture file names before soft-delete so we can remove the objects.
-  const { data: fileRows, error: fileErr } = await supabase
-    .from("post_files")
-    .select("file_name")
-    .eq("post_id", id);
-  if (fileErr) return res.status(500).json({ error: "Failed to delete post." });
 
   const { error: softErr } = await supabase
     .from("posts")
@@ -872,15 +1163,11 @@ app.delete("/api/posts/:id", requireAuth, asyncHandler(async (req, res) => {
     .eq("id", id);
   if (softErr) return res.status(500).json({ error: "Failed to delete post." });
 
-  // Best-effort storage cleanup: the post is already hidden/deleted.
-  const names = (fileRows || []).map(f => f.file_name).filter(Boolean);
-  if (names.length) {
-    const { error: rmErr } = await supabase.storage.from(STORAGE_BUCKET).remove(names);
-    if (rmErr) console.error("Storage remove failed:", rmErr.message);
-  }
+  await moveFilesAway([id]);
 
-  logEvent("message_deleted", req.user.id, { id, soft: true, files_removed: names.length });
-  broadcast("post-deleted", { id });
+  logEvent("message_deleted", req.user.id, { id, author: row.author, room_id: row.room_id || null });
+  if (row.room_id) broadcast("room-activity", { roomId: row.room_id, postId: id, kind: "deleted" });
+  else             broadcast("post-deleted", { id });
   res.status(204).end();
 }));
 

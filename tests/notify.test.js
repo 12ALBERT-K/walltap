@@ -305,5 +305,55 @@ async function test(name, fn) {
     assert.ok(pref.last_seen_at);
   });
 
-  process.exit(process.exitCode || 0);
+  await test('room notifications only go to room members and use room urls', async () => {
+    fakeWebPush._sent.length = 0;
+    const state = {};
+    const sb = makeFakeSupabase(state);
+    await sb.from('profiles').insert({ id:'author', username:'alice' });
+    await sb.from('profiles').insert({ id:'u1', username:'bob' });
+    await sb.from('profiles').insert({ id:'u2', username:'carol' });
+    await sb.from('push_subscriptions').insert({ user_id:'u1', endpoint:'https://fcm.googleapis.com/fcm/send/u1', p256dh:'p', auth:'a' });
+    await sb.from('push_subscriptions').insert({ user_id:'u2', endpoint:'https://fcm.googleapis.com/fcm/send/u2', p256dh:'p', auth:'a' });
+    await sb.from('room_members').insert({ room_id:'r1', user_id:'author', role:'owner' });
+    await sb.from('room_members').insert({ room_id:'r1', user_id:'u1', role:'member' });
+    // u2 is NOT a member
+    const events = [];
+    const logEvent = async () => {};
+    await notify.notifyNewPost(sb, logEvent, { id:'p1', author_id:'author', text:'hello', room_id:'r1' }, 'alice', { roomId:'r1', roomName:'Squad' });
+    await notify.flushQueue(sb, logEvent, 'u1');
+    await notify.flushQueue(sb, logEvent, 'u2');
+    const u1 = fakeWebPush._sent.filter(x => x.sub.endpoint.endsWith('/u1'));
+    const u2 = fakeWebPush._sent.filter(x => x.sub.endpoint.endsWith('/u2'));
+    assert.equal(u1.length, 1);
+    assert.equal(u2.length, 0);
+    assert.match(u1[0].payload.url, /room=r1/);
+    assert.match(u1[0].payload.title, /Squad/);
+  });
+
+  await test('digest counts only public and member-room posts', async () => {
+    fakeWebPush._sent.length = 0;
+    const state = {};
+    const sb = makeFakeSupabase(state);
+    const now = new Date('2026-01-03T12:00:00Z');
+    const oldSeen = new Date('2026-01-01T00:00:00Z').getTime();
+    await sb.from('push_subscriptions').insert({ user_id:'u1', endpoint:'https://fcm.googleapis.com/fcm/send/u1', p256dh:'p', auth:'a' });
+    await sb.from('notification_prefs').insert({ user_id:'u1', messages:true, mentions:true, calls:true, digest:true, tz:'UTC', last_seen_at: oldSeen, ignored_digests:0, last_digest_at:null });
+    await sb.from('room_members').insert({ room_id:'r1', user_id:'u1', role:'member' });
+    // public post -> counts
+    await sb.from('posts').insert({ id:'p1', author_id:'other', room_id:null, timestamp: Date.parse('2026-01-02T00:00:00Z'), deleted_at: null });
+    // member room post -> counts
+    await sb.from('posts').insert({ id:'p2', author_id:'other', room_id:'r1', timestamp: Date.parse('2026-01-02T00:00:00Z'), deleted_at: null });
+    // other room post -> should NOT count
+    await sb.from('posts').insert({ id:'p3', author_id:'other', room_id:'r2', timestamp: Date.parse('2026-01-02T00:00:00Z'), deleted_at: null });
+    // own post -> should NOT count
+    await sb.from('posts').insert({ id:'p4', author_id:'u1', room_id:null, timestamp: Date.parse('2026-01-02T00:00:00Z'), deleted_at: null });
+
+    const events = [];
+    const logEvent = async () => {};
+    const r1 = await notify.runDigestOnce(sb, logEvent, now);
+    assert.equal(r1.sent, 1);
+    assert.equal(fakeWebPush._sent.length, 1);
+    assert.match(fakeWebPush._sent[0].payload.body, /2 new messages/);
+  });
+
 })();
