@@ -37,3 +37,12 @@ services:
         sync: false
       - key: TURN_TTL_SECONDS
         value: 3600
+      # Web Push. Required for browser notifications. Leave sync:false and set
+      # the pair in the Render dashboard; generate with:
+      #   npx web-push generate-vapid-keys
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false

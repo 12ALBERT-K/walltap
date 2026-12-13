@@ -1480,6 +1480,11 @@ async function ensureServiceWorker() {
   if (!("serviceWorker" in navigator)) return null;
   try {
     const reg = await navigator.serviceWorker.register("/sw.js");
+    // register() can resolve while the worker is still installing; subscribe()
+    // needs an active worker, so wait for it before returning the registration.
+    if (navigator.serviceWorker.ready) {
+      try { await navigator.serviceWorker.ready; } catch (_) {}
+    }
     return reg;
   } catch (_) { return null; }
 }
@@ -1504,12 +1509,24 @@ async function enablePushNotifications(source) {
   if (!reg) { showToast("Could not enable notifications."); return false; }
   try {
     const keyRes = await apiFetch("/api/push/key");
-    if (!keyRes.ok) { showToast("Push is not configured on this server."); return false; }
+    if (!keyRes.ok) { showToast("Push is not configured on this server (missing VAPID keys)."); return false; }
     const { key } = await parseJsonSafe(keyRes);
-    if (!key) { showToast("Push is not configured on this server."); return false; }
+    if (!key) { showToast("Push is not configured on this server (missing VAPID keys)."); return false; }
+    const wantedKey = urlBase64ToUint8Array(key);
     let sub = await reg.pushManager.getSubscription();
+    if (sub && sub.options && sub.options.applicationServerKey) {
+      // A key change invalidates existing subscriptions; resubscribe instead of
+      // saving one the server's VAPID pair can never deliver to.
+      const current = new Uint8Array(sub.options.applicationServerKey);
+      const same = current.length === wantedKey.length &&
+        current.every((value, i) => value === wantedKey[i]);
+      if (!same) {
+        try { await sub.unsubscribe(); } catch (_) {}
+        sub = null;
+      }
+    }
     if (!sub) {
-      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(key) });
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: wantedKey });
     }
     pushSubscription = sub;
     const saveRes = await apiFetch("/api/push/subscribe", {

@@ -497,6 +497,7 @@ app.get("/health", (req, res) => {
     ready,
     configured: MISSING.length === 0,
     supabase: Boolean(supabase),
+    push: hasVapid(),
     time: new Date().toISOString()
   };
   res.status(ready ? 200 : 503).json(body);

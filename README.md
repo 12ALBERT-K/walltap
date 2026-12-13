@@ -228,7 +228,8 @@ them to the browser or the admin dashboard.
 ## Health and PWA
 
 - `GET /health` is a process/readiness probe (200 only after schema + storage
-  init, 503 otherwise). `GET /health/db` additionally touches Postgres and
+  init, 503 otherwise) and reports `push` so you can tell whether VAPID keys are
+  configured. `GET /health/db` additionally touches Postgres and
   returns 503 if the database is unreachable; it exposes no counts or error text.
 - `public/manifest.webmanifest` plus `public/icon-192.png` and
   `public/icon-512.png` make the app installable. The manifest is served as
