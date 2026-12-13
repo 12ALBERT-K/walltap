@@ -46,6 +46,17 @@ const recoveryPanel    = document.getElementById("recovery-panel");
 const recoveryNewPass  = document.getElementById("recovery-new-pass");
 const recoveryConfirmPass = document.getElementById("recovery-confirm-pass");
 const recoveryConfirmBtn  = document.getElementById("recovery-confirm-btn");
+const resetUseCode     = document.getElementById("reset-use-code");
+const recoveryCodePanel = document.getElementById("recovery-code-panel");
+const recoveryUsername = document.getElementById("recovery-username");
+const recoveryCodeInput = document.getElementById("recovery-code-input");
+const recoveryCodeNewPass = document.getElementById("recovery-code-new-pass");
+const recoveryCodeConfirmPass = document.getElementById("recovery-code-confirm-pass");
+const recoveryCodeBtn  = document.getElementById("recovery-code-btn");
+const recoveryGenPass  = document.getElementById("recovery-gen-pass");
+const recoveryGenerateBtn = document.getElementById("recovery-generate-btn");
+const recoveryCodesMsg = document.getElementById("recovery-codes-msg");
+const recoveryCodesOut = document.getElementById("recovery-codes-out");
 const resetError       = document.getElementById("reset-error");
 const resetBack        = document.getElementById("reset-back");
 const logoutBtn   = document.getElementById("logout-btn");
@@ -146,7 +157,10 @@ let recSeconds  = 0;
 const localIds  = new Set();
 
 // ── Calls state (Phase 3) ────────────────────────────────────
-const CALL_ICE        = [{ urls: "stun:stun.l.google.com:19302" }];
+// Default ICE servers; replaced with the server's list (which may include
+// TURN) before the first call. See loadIceServers().
+let CALL_ICE          = [{ urls: "stun:stun.l.google.com:19302" }];
+let iceLoaded         = false;
 const CALL_TIMEOUT    = 30000;
 let callState         = "idle";   // idle | outgoing | incoming | connecting | active
 let callPeerId        = null;
@@ -1285,6 +1299,7 @@ function syncAuthToggle() {
 
 function showSignInForm() {
   resetPanel.classList.add("hidden");
+  if (recoveryCodePanel) recoveryCodePanel.classList.add("hidden");
   setMainAuthVisible(true);
   resetError.textContent = "";
 }
@@ -1294,8 +1309,23 @@ function showResetRequest() {
   setMainAuthVisible(false);
   resetRequestGroup.classList.remove("hidden");
   recoveryPanel.classList.add("hidden");
+  if (recoveryCodePanel) recoveryCodePanel.classList.add("hidden");
+  if (resetUseCode) resetUseCode.classList.remove("hidden");
   resetNote.textContent = "Enter your username and we'll tell you how to get back in.";
   resetError.textContent = "";
+}
+
+function showRecoveryCodePanel() {
+  resetPanel.classList.remove("hidden");
+  setMainAuthVisible(false);
+  resetRequestGroup.classList.add("hidden");
+  recoveryPanel.classList.add("hidden");
+  if (recoveryCodePanel) recoveryCodePanel.classList.remove("hidden");
+  if (resetUseCode) resetUseCode.classList.add("hidden");
+  resetNote.textContent = "Enter one of the recovery codes you saved.";
+  resetError.textContent = "";
+  if (recoveryUsername && !recoveryUsername.value) recoveryUsername.value = resetEmail.value.trim();
+  if (recoveryUsername) recoveryUsername.focus();
 }
 
 function enterRecoveryMode() {
@@ -1303,6 +1333,8 @@ function enterRecoveryMode() {
   resetPanel.classList.remove("hidden");
   setMainAuthVisible(false);
   resetRequestGroup.classList.add("hidden");
+  if (recoveryCodePanel) recoveryCodePanel.classList.add("hidden");
+  if (resetUseCode) resetUseCode.classList.add("hidden");
   recoveryPanel.classList.remove("hidden");
   resetNote.textContent = "Choose a new password.";
   resetError.textContent = "";
@@ -1316,6 +1348,7 @@ function enterApp() {
   loadRooms().then(() => handleDeepLinks());
   connectRealtime();
   connectCalls();
+  loadIceServers().catch(() => {});
   logEvent("page_view");
 }
 
@@ -1423,6 +1456,9 @@ function openNotifyModal() {
   notifyModal.style.display = "flex";
   notifyModal.setAttribute("aria-hidden", "false");
   if (notifyModalMsg) notifyModalMsg.textContent = "";
+  if (recoveryCodesMsg) recoveryCodesMsg.textContent = "";
+  if (recoveryCodesOut) { recoveryCodesOut.textContent = ""; recoveryCodesOut.classList.add("hidden"); }
+  if (recoveryGenPass) recoveryGenPass.value = "";
   loadNotificationPrefs();
 }
 function closeNotifyModal() {
@@ -1779,6 +1815,86 @@ async function handleRecoveryConfirm() {
   }
 }
 
+async function handleRecoveryCodeReset() {
+  const username = recoveryUsername ? recoveryUsername.value.trim() : "";
+  const code     = recoveryCodeInput ? recoveryCodeInput.value.trim() : "";
+  const pass     = recoveryCodeNewPass ? recoveryCodeNewPass.value : "";
+  const pass2    = recoveryCodeConfirmPass ? recoveryCodeConfirmPass.value : "";
+  resetError.textContent = "";
+
+  if (!username) { resetError.textContent = "Enter your username."; return; }
+  if (!code)     { resetError.textContent = "Enter a recovery code."; return; }
+  if (pass.length < 6) { resetError.textContent = "Password must be at least 6 characters."; return; }
+  if (pass !== pass2)  { resetError.textContent = "Passwords don't match."; return; }
+  if (!supabase) { resetError.textContent = "Supabase is not configured."; return; }
+
+  recoveryCodeBtn.disabled    = true;
+  recoveryCodeBtn.textContent = "Resetting…";
+  try {
+    const res = await fetch("/api/recovery/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, code, password: pass })
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) throw new Error((data && data.error) || "Could not reset the password.");
+
+    if (data.access_token && data.refresh_token) {
+      await supabase.auth.setSession({
+        access_token: data.access_token,
+        refresh_token: data.refresh_token
+      });
+      history.replaceState(null, "", location.pathname);
+      const { data: sess } = await supabase.auth.getSession();
+      if (sess && sess.session) { applySession(sess.session); enterApp(); }
+      showToast("Password updated. You're signed in.");
+    } else {
+      if (recoveryCodePanel) recoveryCodePanel.classList.add("hidden");
+      if (resetUseCode) resetUseCode.classList.remove("hidden");
+      resetRequestGroup.classList.remove("hidden");
+      resetNote.textContent = "Password updated. Sign in with your new password.";
+    }
+  } catch (err) {
+    resetError.textContent = err.message || "Could not reset the password.";
+  } finally {
+    recoveryCodeBtn.disabled    = false;
+    recoveryCodeBtn.textContent = "Reset password";
+  }
+}
+
+async function handleGenerateRecoveryCodes() {
+  const password = recoveryGenPass ? recoveryGenPass.value : "";
+  if (recoveryCodesMsg) recoveryCodesMsg.textContent = "";
+  if (!password) {
+    if (recoveryCodesMsg) recoveryCodesMsg.textContent = "Enter your current password.";
+    return;
+  }
+  recoveryGenerateBtn.disabled    = true;
+  recoveryGenerateBtn.textContent = "Generating…";
+  try {
+    const res = await apiFetch("/api/recovery-codes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password })
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) throw new Error((data && data.error) || "Could not generate recovery codes.");
+    if (recoveryCodesOut) {
+      recoveryCodesOut.textContent = (data.codes || []).join("\n");
+      recoveryCodesOut.classList.remove("hidden");
+    }
+    if (recoveryGenPass) recoveryGenPass.value = "";
+    if (recoveryCodesMsg) {
+      recoveryCodesMsg.textContent = "Save these now. Each code works once and they won't be shown again.";
+    }
+  } catch (err) {
+    if (recoveryCodesMsg) recoveryCodesMsg.textContent = err.message || "Could not generate recovery codes.";
+  } finally {
+    recoveryGenerateBtn.disabled    = false;
+    recoveryGenerateBtn.textContent = "Generate codes";
+  }
+}
+
 
 // ── Realtime — live updates via Supabase Realtime broadcast on
 // the shared "board" channel (event parity with the old SSE stream).
@@ -1824,9 +1940,26 @@ function connectRealtime() {
 //  who's online + targeted broadcast messages carry the call
 //  flow: invite → accept/decline/busy → offer → answer → ICE).
 //  Peer-to-peer media needs TURN for hostile NATs; ICE starts
-//  STUN-only (see CALL_ICE) — add TURN servers there when
-//  available (Cloudflare Calls / Twilio, ROADMAP Phase 3).
+//  with STUN and picks up TURN when the server has credentials
+//  configured (see GET /api/ice-servers).
 // ============================================================
+
+async function loadIceServers() {
+  if (iceLoaded) return CALL_ICE;
+  try {
+    const res = await apiFetch("/api/ice-servers");
+    if (res.ok) {
+      const data = await parseJsonSafe(res);
+      if (data && Array.isArray(data.iceServers) && data.iceServers.length) {
+        CALL_ICE = data.iceServers;
+      }
+    }
+  } catch (err) {
+    console.warn("ice-servers failed:", err);
+  }
+  iceLoaded = true;
+  return CALL_ICE;
+}
 
 function inCall() {
   return callState !== "idle";
@@ -2047,12 +2180,16 @@ async function acceptCall() {
     return;
   }
 
-  sendCallSignal("call-accept", { to: callPeerId });
+  const peerId = callPeerId;
   callState = "connecting";
   localStream = stream;
   showActiveCall(callPeerName, "Connecting…");
   attachLocalVideo();
-  createPeerConnection();
+  // Build the peer connection before telling the caller we accepted, otherwise
+  // its offer can arrive while ICE config is still loading and be dropped.
+  await createPeerConnection();
+  if (callState !== "connecting" || !pc) return;
+  sendCallSignal("call-accept", { to: peerId });
 }
 
 function declineCall() {
@@ -2069,10 +2206,10 @@ function declineCall() {
 }
 
 // ── Peer connection ──────────────────────────────────────────
-// With STUN-only ICE a peer behind a symmetric NAT or a restrictive corporate
-// firewall can never produce a candidate pair. The browser then sits in
-// "connecting" indefinitely with the camera still recording, so arm a deadline
-// for the connect phase and fail it loudly instead of hanging.
+// Even with TURN configured, a peer behind a restrictive corporate firewall can
+// fail to produce a candidate pair. The browser then sits in "connecting"
+// indefinitely with the camera still recording, so arm a deadline for the
+// connect phase and fail it loudly instead of hanging.
 const CONNECT_TIMEOUT_MS = 30000;
 let connectTimer = null;
 
@@ -2090,7 +2227,8 @@ function clearConnectTimeout() {
   if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
 }
 
-function createPeerConnection() {
+async function createPeerConnection() {
+  await loadIceServers();
   pc = new RTCPeerConnection({ iceServers: CALL_ICE });
   pc.onicecandidate = (e) => {
     if (e.candidate && callChannel && callPeerId) {
@@ -2137,7 +2275,7 @@ function flushPendingIce() {
   }
 }
 
-function handleCallAccept(payload) {
+async function handleCallAccept(payload) {
   if (!payload || payload.to !== currentUserId) return;
   if (callState !== "outgoing") return;
   clearTimeout(ringTimer);
@@ -2145,7 +2283,8 @@ function handleCallAccept(payload) {
   callState = "connecting";
   setCallStateLabel("Connecting…");
   armConnectTimeout();
-  createPeerConnection();
+  await createPeerConnection();
+  if (callState !== "connecting" || !pc) return;
   pc.createOffer()
     .then((offer) => pc.setLocalDescription(offer))
     .then(() => sendCallSignal("call-offer", { to: callPeerId, sdp: pc.localDescription }))
@@ -2425,7 +2564,10 @@ authToggle.addEventListener("click", () => {
 authForgot.addEventListener("click", showResetRequest);
 resetBack.addEventListener("click", showSignInForm);
 resetRequestBtn.addEventListener("click", handleResetRequest);
+resetUseCode.addEventListener("click", showRecoveryCodePanel);
 recoveryConfirmBtn.addEventListener("click", handleRecoveryConfirm);
+recoveryCodeBtn.addEventListener("click", handleRecoveryCodeReset);
+recoveryGenerateBtn.addEventListener("click", handleGenerateRecoveryCodes);
 resetEmail.addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); handleResetRequest(); }
 });
@@ -2434,6 +2576,12 @@ recoveryNewPass.addEventListener("keydown", e => {
 });
 recoveryConfirmPass.addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); handleRecoveryConfirm(); }
+});
+if (recoveryCodeConfirmPass) recoveryCodeConfirmPass.addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); handleRecoveryCodeReset(); }
+});
+if (recoveryGenPass) recoveryGenPass.addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); handleGenerateRecoveryCodes(); }
 });
 
 logoutBtn.addEventListener("click", handleLogout);
@@ -2457,8 +2605,6 @@ updateSendBtn();
 if (isRecoveryLink) enterRecoveryMode();
 initNotifications();
 checkAuth();
-})();
-
 
 // Rooms UI wiring
 if (roomsAddBtn) roomsAddBtn.addEventListener('click', openRoomsModal);
@@ -2483,3 +2629,4 @@ if (roomInfoDelete) roomInfoDelete.addEventListener('click', deleteCurrentRoom);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && currentRoomId) markRoomReadSoon(currentRoomId);
 });
+})();

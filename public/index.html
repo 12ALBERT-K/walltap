@@ -5,7 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Walltap</title>
   <link rel="icon" type="image/png" href="logo.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <meta name="theme-color" content="#073642" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="description" content="Walltap — a real-time public board for sharing text and files." />
 
 
@@ -662,6 +666,8 @@
     .notify-quiet-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .notify-quiet-controls select { background:#002b36; color:var(--base1); border:1px solid var(--border); border-radius:8px; padding:8px; }
     .notify-quiet-note { color:var(--base0); font-size:.8rem; margin-top:6px; }
+.notify-quiet-controls input[type="password"] { flex:1 1 150px; min-width:120px; background:#002b36; color:var(--base1); border:1px solid var(--border); border-radius:8px; padding:9px 10px; }
+.recovery-codes { margin:10px 0 0; padding:10px; background:#002b36; border:1px solid var(--border); border-radius:8px; color:var(--base1); font-size:.9rem; line-height:1.5; white-space:pre; overflow-x:auto; user-select:all; }
     .notify-modal-msg { min-height:1.2em; font-size:.85rem; color:var(--base1); margin-top:8px; }
     .notify-modal-actions, .notify-optin-actions { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }
     .notify-save { background:var(--cyan); color:#002b36; border:none; border-radius:8px; padding:10px 14px; font-weight:700; cursor:pointer; }
@@ -1298,6 +1304,14 @@
         <input type="password" id="recovery-confirm-pass" placeholder="Confirm new password" autocomplete="new-password" />
         <button id="recovery-confirm-btn">Set new password</button>
       </div>
+      <div class="auth-toggle" id="reset-use-code">Use a recovery code</div>
+      <div id="recovery-code-panel" class="hidden">
+        <input type="text" id="recovery-username" placeholder="Username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="40" />
+        <input type="text" id="recovery-code-input" placeholder="Recovery code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="20" />
+        <input type="password" id="recovery-code-new-pass" placeholder="New password" autocomplete="new-password" />
+        <input type="password" id="recovery-code-confirm-pass" placeholder="Confirm new password" autocomplete="new-password" />
+        <button id="recovery-code-btn">Reset password</button>
+      </div>
       <div class="auth-error" id="reset-error"></div>
       <div class="auth-toggle" id="reset-back">Back to sign in</div>
     </div>
@@ -1367,6 +1381,16 @@
         <select id="pref-quiet-end" aria-label="Quiet hours end"></select>
       </div>
       <div class="notify-quiet-note">Uses your device time zone.</div>
+    </div>
+    <div class="notify-quiet">
+      <div class="notify-quiet-label">Account recovery</div>
+      <div class="notify-quiet-note">Generate one-time codes to reset your password if you lose it.</div>
+      <div class="notify-modal-actions" style="margin-top:8px;">
+        <input type="password" id="recovery-gen-pass" placeholder="Current password" autocomplete="current-password" />
+        <button id="recovery-generate-btn" class="notify-secondary" type="button">Generate codes</button>
+      </div>
+      <div id="recovery-codes-msg" class="notify-modal-msg"></div>
+      <pre id="recovery-codes-out" class="recovery-codes hidden"></pre>
     </div>
     <div id="notify-modal-msg" class="notify-modal-msg"></div>
     <div class="notify-modal-actions">

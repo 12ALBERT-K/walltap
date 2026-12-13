@@ -34,12 +34,15 @@ to satisfy Supabase's unique-identity constraint.
 
 Consequences worth knowing:
 
-- **No self-service password reset.** `walltap.local` cannot receive mail, so
-  "Forgot password?" tells the user to ask an admin, who generates a
-  single-use link from the admin dashboard
-  (`walltap-admin/netlify/functions/send-reset.js`). Passwords are bcrypt
-  hashes, so an admin cannot recover or read a forgotten one — minting a fresh
-  link is the only option, and it is the safe one.
+- **Password recovery without email.** `walltap.local` cannot receive mail, so
+  the sign-in screen offers two routes: an admin-issued single-use link from the
+  admin dashboard (`walltap-admin/netlify/functions/send-reset.js`), or one-time
+  **recovery codes**. Signed-in users generate 8 codes from the bell/settings
+  modal; only SHA-256 hashes are stored (`recovery_codes`, service-role only),
+  and each code works once. `POST /api/recovery/verify` accepts username + code
+  + new password and returns a session. Passwords are bcrypt hashes, so nobody
+  can read a forgotten one — minting a fresh link or using a code is the safe
+  path.
 - **Turn off "Confirm email"** in Supabase → Auth → Email, otherwise sign-up
   dead-ends waiting for a confirmation that will never arrive.
 - **Usernames are the identity.** `handle_new_user()` appends a numeric suffix
@@ -144,13 +147,15 @@ Unfixed, and worth knowing before this meets real traffic:
   endpoint is not rate limited. Expect trouble well before 1,000 posts.
 - **The feed renders every post** with no virtualisation, and does one DOM query
   per post while loading.
-- **Signed URLs expire after 7 days** and there is no refresh endpoint, so
-  attachments in old posts break permanently once the TTL passes.
+- **Signed URLs are short-lived (1 hour by default).** Attachments are re-signed
+  on demand through `POST /api/posts/refresh-files` when they expire, so old
+  posts recover instead of breaking permanently.
 - **Soft-deleted posts keep their files in Storage forever**; there is no
   cleanup job.
-- **Calls are STUN-only** — no TURN — so they fail on symmetric NAT and most
-  corporate/mobile networks. There is also no connect-phase timeout, so a failed
-  call can sit on "Connecting…" with the camera still on.
+- **Calls are STUN-only unless TURN is configured.** Set `TURN_URLS` plus either
+  `TURN_USERNAME`/`TURN_CREDENTIAL` or `TURN_SECRET` to enable a relay for
+  symmetric NAT and restrictive mobile/corporate networks. A connect-phase
+  timeout ends calls that cannot establish media.
 - `npm run backfill-profiles` reads all profile ids in one unpaginated query; past
   1,000 profiles an existing admin can fall outside the fetched set and be
   overwritten with `is_admin = false`. Fix before running it on a large project.
@@ -183,7 +188,7 @@ More detail in [`ROADMAP.md`](ROADMAP.md).
 - Once joined, a member can switch between Public and their rooms freely; room content is only returned to members (non-member/missing room returns the same 404).
 - Room posts use a content-free realtime signal (`room-activity`) on the existing private `board` channel; clients fetch the post via a membership-checked endpoint.
 - Owners can rotate the invite code, remove members, or delete the room. Deleting/closing a room soft-deletes its posts and moves files to `deleted/`.
-- Room schema is created by `ensureSchema()` on server start (service-role only: `rooms`, `room_members`, `posts.room_id`).
+- Room schema is created by `initSchema()` on server start (service-role only: `rooms`, `room_members`, `posts.room_id`).
 
 ## Environment variables
 
@@ -199,8 +204,17 @@ PORT=3000
 MAX_FILE_SIZE_MB=15
 MAX_FILES=5
 STORAGE_BUCKET=uploads
-SIGNED_URL_TTL_SECONDS=60        # default 60s; client refreshes on demand
-DB_SCHEMA_LOCK_KEY=918273645     # advisory lock for schema boot
+SIGNED_URL_TTL_SECONDS=3600      # default 1h; client re-signs on demand
+STARTUP_RETRY_MS=5000            # schema/storage retry backoff
+STARTUP_RETRY_MAX_MS=60000
+
+# TURN relay for calls (optional; STUN-only without it)
+TURN_URLS=turn:turn.example.com:3478?transport=udp
+TURN_USERNAME=...
+TURN_CREDENTIAL=...
+# Or a coturn-compatible shared secret for ephemeral per-user credentials:
+# TURN_SECRET=...
+# TURN_TTL_SECONDS=3600
 
 # Web Push (optional, for engagement notifications)
 VAPID_PUBLIC_KEY=...
@@ -210,6 +224,15 @@ VAPID_SUBJECT=mailto:admin@example.com
 
 `SUPABASE_SERVICE_ROLE_KEY` and `DATABASE_URL` are server-only. Never expose
 them to the browser or the admin dashboard.
+
+## Health and PWA
+
+- `GET /health` is a process/readiness probe (200 only after schema + storage
+  init, 503 otherwise). `GET /health/db` additionally touches Postgres and
+  returns 503 if the database is unreachable; it exposes no counts or error text.
+- `public/manifest.webmanifest` plus `public/icon-192.png` and
+  `public/icon-512.png` make the app installable. The manifest is served as
+  `application/manifest+json`.
 
 ## Engagement notifications
 

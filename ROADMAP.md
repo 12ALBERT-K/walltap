@@ -110,9 +110,10 @@ Netlify).
       video, mute, camera toggle, hang up, duration timer), peer-offline hangup.
 - [x] Call history to `events`: `call_started` / `call_received` /
       `call_ended` (with duration), client-side like `page_view`.
-- [ ] **TURN fallback** for hostile NATs. STUN-only today (`CALL_ICE` in
-      `public/app.js`). Recommend managed relay (Cloudflare Calls / Twilio),
-      revisit self-hosting coturn at scale.
+- [x] **TURN support** for hostile NATs. The server exposes
+      `GET /api/ice-servers`; set `TURN_URLS` plus static credentials or
+      `TURN_SECRET` for a coturn-compatible relay. Without those vars calls stay
+      STUN-only. A connect-phase timeout ends calls that cannot establish media.
 - [ ] Manual two-browser media test on real devices/NATs (getUserMedia/WebRTC
       can't run in CI). Transport + signaling are verified; the media handshake
       needs a human on two browsers.

@@ -24,4 +24,16 @@ services:
       - key: MAX_FILES
         value: 5
       - key: SIGNED_URL_TTL_SECONDS
-        value: 604800
+        value: 3600
+      # Optional TURN relay for calls. Set these in the Render dashboard
+      # (sync:false keeps secrets out of git).
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false
+      - key: TURN_SECRET
+        sync: false
+      - key: TURN_TTL_SECONDS
+        value: 3600

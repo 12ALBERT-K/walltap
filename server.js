@@ -21,8 +21,10 @@ process.on("unhandledRejection", (reason) => {
   console.error("unhandledRejection:", reason instanceof Error ? reason.stack || reason.message : reason);
 });
 process.on("uncaughtException", (err) => {
+  // Async route failures are already caught by asyncHandler and answered with
+  // a 500. Reaching here means something outside a request threw; log it and
+  // keep serving rather than forcing a 30-60s cold start on the free tier.
   console.error("uncaughtException:", err.stack || err.message);
-  process.exit(1);
 });
 
 // Express 4 does NOT forward a rejected promise from an async handler to the
@@ -46,6 +48,14 @@ const SIGNED_URL_TTL_SECONDS    = Number(process.env.SIGNED_URL_TTL_SECONDS || 6
 const DB_SSL_REJECT_UNAUTHORIZED = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
 const STARTUP_RETRY_MS          = Number(process.env.STARTUP_RETRY_MS || 5000);
 const STARTUP_RETRY_MAX_MS      = Number(process.env.STARTUP_RETRY_MAX_MS || 60000);
+// Optional TURN relay for 1:1 calls. TURN_URLS is comma-separated. Either set
+// static credentials (TURN_USERNAME/TURN_CREDENTIAL) or a coturn-compatible
+// shared secret (TURN_SECRET) to mint short-lived per-user credentials.
+const TURN_URLS          = String(process.env.TURN_URLS || "").split(",").map(s => s.trim()).filter(Boolean);
+const TURN_USERNAME      = process.env.TURN_USERNAME || "";
+const TURN_CREDENTIAL    = process.env.TURN_CREDENTIAL || "";
+const TURN_SECRET        = process.env.TURN_SECRET || "";
+const TURN_TTL_SECONDS   = Math.max(60, Number(process.env.TURN_TTL_SECONDS || 3600));
 
 const REQUIRED = { SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY };
 const MISSING  = Object.entries(REQUIRED).filter(([, v]) => !v).map(([k]) => k);
@@ -112,8 +122,49 @@ const SCHEMA_SQL = `
   ALTER TABLE room_members ENABLE ROW LEVEL SECURITY;
   REVOKE ALL ON public.rooms FROM anon, authenticated;
   REVOKE ALL ON public.room_members FROM anon, authenticated;
+
+  -- One-time password-recovery codes (hashed). Service-role only: the server
+  -- generates and verifies them, and the plaintext is shown to the user once.
+  CREATE TABLE IF NOT EXISTS recovery_codes (
+    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id    uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    code_hash  text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    used_at    timestamptz
+  );
+  CREATE INDEX IF NOT EXISTS recovery_codes_user_idx ON recovery_codes(user_id);
+  ALTER TABLE recovery_codes ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.recovery_codes FROM anon, authenticated;
+
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS room_id uuid REFERENCES rooms(id) ON DELETE CASCADE;
   CREATE INDEX IF NOT EXISTS posts_room_ts_idx ON posts(room_id, timestamp DESC);
+
+  -- Defense in depth for direct PostgREST readers: a post_files row is visible
+  -- only when its post is public (room_id IS NULL) or the caller is a member of
+  -- the post's room. SECURITY DEFINER avoids recursive RLS evaluation on posts
+  -- and room_members. The server itself uses the service role and bypasses RLS.
+  CREATE OR REPLACE FUNCTION public.can_read_post_file(p_post_id text)
+  RETURNS boolean
+  LANGUAGE sql
+  STABLE
+  SECURITY DEFINER
+  SET search_path = public
+  AS $$
+    SELECT EXISTS (
+      SELECT 1 FROM posts p
+      WHERE p.id = p_post_id
+        AND p.deleted_at IS NULL
+        AND (
+          p.room_id IS NULL
+          OR EXISTS (
+            SELECT 1 FROM room_members m
+            WHERE m.room_id = p.room_id AND m.user_id = auth.uid()
+          )
+        )
+    );
+  $$;
+  REVOKE ALL ON FUNCTION public.can_read_post_file(text) FROM PUBLIC;
+  GRANT EXECUTE ON FUNCTION public.can_read_post_file(text) TO authenticated;
 
   -- profiles: app-specific fields on top of auth.users.
   -- A trigger keeps it in sync with new signups automatically.
@@ -278,9 +329,13 @@ const SCHEMA_SQL = `
 
   DO $$
   BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='post_files' AND policyname='post_files readable by authenticated') THEN
-      CREATE POLICY "post_files readable by authenticated" ON post_files FOR SELECT USING (auth.role() = 'authenticated');
-    END IF;
+    -- Re-applied every boot so an old permissive rule is replaced. The old
+    -- policy let any authenticated user SELECT every file row, including files
+    -- attached to private-room posts. The function scopes rows to readable posts.
+    DROP POLICY IF EXISTS "post_files readable by authenticated" ON post_files;
+    CREATE POLICY "post_files readable by authenticated" ON post_files
+      FOR SELECT TO authenticated
+      USING (public.can_read_post_file(post_id));
 
     IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='profiles' AND policyname='profiles readable by authenticated') THEN
       CREATE POLICY "profiles readable by authenticated" ON profiles FOR SELECT USING (auth.role() = 'authenticated');
@@ -346,7 +401,16 @@ async function initSchema() {
   const ssl = DATABASE_URL.includes("sslmode=")
     ? undefined
     : { rejectUnauthorized: DB_SSL_REJECT_UNAUTHORIZED };
-  const pool = new Pool({ connectionString: DATABASE_URL, ssl });
+  const pool = new Pool({
+    connectionString: DATABASE_URL,
+    ssl,
+    // Without these a dead/slow database can hang the startup attempt forever,
+    // so the retry loop never gets a chance to run.
+    connectionTimeoutMillis: 10000,
+    query_timeout: 15000,
+    statement_timeout: 15000,
+    max: 2
+  });
   try {
     await pool.query(SCHEMA_SQL);
     console.log("   Schema        → ensured");
@@ -406,6 +470,13 @@ app.use((req, res, next) => {
   next();
 });
 
+// Serve the PWA manifest with the correct media type (some static servers
+// fall back to application/octet-stream for .webmanifest).
+app.get("/manifest.webmanifest", (req, res) => {
+  res.type("application/manifest+json");
+  res.sendFile(path.join(__dirname, "public", "manifest.webmanifest"));
+});
+
 app.use(express.static(path.join(__dirname, "public")));
 
 // Public client config — the browser only ever sees the anon key.
@@ -420,6 +491,7 @@ app.get("/config.js", (req, res) => {
 // Liveness/readiness probe for Render and uptime pingers.
 // 200 when initialized; 503 while starting/misconfigured so monitors see downtime.
 app.get("/health", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   const body = {
     ok: ready,
     ready,
@@ -430,6 +502,26 @@ app.get("/health", (req, res) => {
   res.status(ready ? 200 : 503).json(body);
 });
 
+// Database probe for uptime monitors. Unlike /health this actually touches the
+// database, so it can distinguish "process is up" from "database is reachable".
+// It returns no counts, names or error text.
+app.get("/health/db", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const time = new Date().toISOString();
+  if (!ready || !supabase) {
+    return res.status(503).json({ ok: false, database: "unavailable", time });
+  }
+  const started = Date.now();
+  try {
+    const { error } = await supabase.from("profiles").select("id").limit(1);
+    if (error) throw error;
+    res.json({ ok: true, database: "ok", latency_ms: Date.now() - started, time });
+  } catch (err) {
+    console.error("health/db failed:", err.message);
+    res.status(503).json({ ok: false, database: "unavailable", time });
+  }
+});
+
 // ── Auth helpers ──────────────────────────────────────────────
 function displayName(user) {
   const md = user.user_metadata || {};
@@ -438,9 +530,10 @@ function displayName(user) {
 }
 
 function bearerToken(req) {
+  // Authorization header only. A ?token= bearer would land in proxy logs,
+  // browser history and Referer headers; the client always sends the header.
   const header = req.headers.authorization || "";
   if (header.startsWith("Bearer ")) return header.slice(7).trim();
-  if (typeof req.query.token === "string") return req.query.token;
   return "";
 }
 
@@ -490,6 +583,25 @@ const loginLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
 const getLimiter   = rateLimit({ windowMs: 60 * 1000, max: 120 });
 const refreshLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
 
+// ICE servers for 1:1 calls. STUN is always present; TURN is added when the
+// deployment supplies credentials, so strict/symmetric NATs can relay media.
+app.get("/api/ice-servers", getLimiter, requireAuth, (req, res) => {
+  const iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+  if (TURN_URLS.length) {
+    if (TURN_SECRET) {
+      // coturn REST API ephemeral credential: username is "<expiry>:<user>".
+      const expires = Math.floor(Date.now() / 1000) + TURN_TTL_SECONDS;
+      const username = `${expires}:${req.user.id}`;
+      const credential = crypto.createHmac("sha1", TURN_SECRET).update(username).digest("base64");
+      iceServers.push({ urls: TURN_URLS, username, credential });
+    } else if (TURN_USERNAME && TURN_CREDENTIAL) {
+      iceServers.push({ urls: TURN_URLS, username: TURN_USERNAME, credential: TURN_CREDENTIAL });
+    }
+  }
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ iceServers });
+});
+
 // ── POST /api/legacy-login ───────────────────────────────────
 // Sign-in fallback for accounts created BEFORE the username system: they live
 // under a real email, so <username>@walltap.local misses them.
@@ -531,6 +643,118 @@ app.post("/api/legacy-login", legacyLoginLimiter, asyncHandler(async (req, res) 
     access_token:  signIn.session.access_token,
     refresh_token: signIn.session.refresh_token
   });
+}));
+
+// -- One-time recovery codes ------------------------------------------------
+// Generated while signed in and stored only as SHA-256 hashes. A user who
+// forgets their password can reset it with username + code + new password.
+const recoveryLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
+const RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no I/O/0/1
+
+function normRecoveryCode(value) {
+  return String(value || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 32);
+}
+
+function hashRecoveryCode(code) {
+  return crypto.createHash("sha256").update(normRecoveryCode(code)).digest("hex");
+}
+
+function newRecoveryCode() {
+  const bytes = crypto.randomBytes(12);
+  let out = "";
+  for (let i = 0; i < 12; i++) out += RECOVERY_ALPHABET[bytes[i] % RECOVERY_ALPHABET.length];
+  return `${out.slice(0, 4)}-${out.slice(4, 8)}-${out.slice(8, 12)}`;
+}
+
+// Generate a fresh batch. Requires the current password so a stolen session
+// alone cannot mint itself a permanent way back in.
+app.post("/api/recovery-codes", recoveryLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const password = typeof (req.body || {}).password === "string" ? req.body.password : "";
+  if (!password || password.length > 200) {
+    return res.status(400).json({ error: "Enter your current password." });
+  }
+  const email = req.user.email;
+  if (!email) return res.status(400).json({ error: "This account cannot use recovery codes." });
+
+  const anon = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  const { error: checkErr } = await anon.auth.signInWithPassword({ email, password });
+  if (checkErr) return res.status(401).json({ error: "Wrong password." });
+
+  const codes = Array.from({ length: 8 }, newRecoveryCode);
+  try {
+    // Replace the unused batch so regenerating invalidates old codes.
+    await supabase.from("recovery_codes").delete()
+      .eq("user_id", req.user.id).is("used_at", null);
+    const { error } = await supabase.from("recovery_codes").insert(
+      codes.map(code => ({ user_id: req.user.id, code_hash: hashRecoveryCode(code) }))
+    );
+    if (error) throw error;
+  } catch (err) {
+    console.error("recovery codes insert failed:", err.message);
+    return res.status(500).json({ error: "Could not generate recovery codes." });
+  }
+
+  logEvent("recovery_codes_generated", req.user.id, { count: codes.length });
+  res.status(201).json({ codes });
+}));
+
+// Username + one unused code + new password. Every failure is the same 401 so
+// this cannot be used to discover usernames or which codes exist.
+app.post("/api/recovery/verify", recoveryLimiter, asyncHandler(async (req, res) => {
+  const fail = () => res.status(401).json({ error: "Invalid username or recovery code." });
+  if (!ready || !supabase) return res.status(503).json({ error: "Server is not ready." });
+
+  const body = req.body || {};
+  const username = String(body.username || "").trim().toLowerCase().slice(0, 40);
+  const code = normRecoveryCode(body.code);
+  const password = typeof body.password === "string" ? body.password : "";
+  if (!username || !code || password.length < 6 || password.length > 200) return fail();
+
+  try {
+    const { data: profile, error: profileErr } = await supabase
+      .from("profiles").select("id").eq("username", username).maybeSingle();
+    if (profileErr) throw profileErr;
+    if (!profile) return fail();
+
+    const { data: row, error: codeErr } = await supabase
+      .from("recovery_codes").select("id")
+      .eq("user_id", profile.id).eq("code_hash", hashRecoveryCode(code))
+      .is("used_at", null).maybeSingle();
+    if (codeErr) throw codeErr;
+    if (!row) return fail();
+
+    const { data: authUser, error: userErr } = await supabase.auth.admin.getUserById(profile.id);
+    if (userErr || !authUser || !authUser.user || !authUser.user.email) {
+      return res.status(500).json({ error: "Password reset failed. Try again." });
+    }
+
+    const { error: updateErr } = await supabase.auth.admin.updateUserById(profile.id, { password });
+    if (updateErr) {
+      console.error("recovery password update failed:", updateErr.message);
+      return res.status(500).json({ error: "Password reset failed. Try again." });
+    }
+    await supabase.from("recovery_codes").update({ used_at: new Date().toISOString() }).eq("id", row.id);
+
+    // Return a session so the browser can enter the app immediately.
+    const anon = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false }
+    });
+    const { data: signIn } = await anon.auth.signInWithPassword({
+      email: authUser.user.email,
+      password
+    });
+    logEvent("password_reset_recovery", profile.id, {});
+    res.json({
+      ok: true,
+      access_token:  signIn && signIn.session ? signIn.session.access_token  : null,
+      refresh_token: signIn && signIn.session ? signIn.session.refresh_token : null
+    });
+  } catch (err) {
+    console.error("recovery verify failed:", err.message);
+    res.status(500).json({ error: "Password reset failed. Try again." });
+  }
 }));
 
 // Feed paging. The default page is deliberately small: it is also the number of
@@ -989,7 +1213,7 @@ app.get("/api/posts", getLimiter, requireAuth, asyncHandler(async (req, res) => 
 }));
 
 // ── POST /api/posts/refresh-files ─────────────────────────────
-// Signed URLs expire (SIGNED_URL_TTL_SECONDS, default 7 days) and the browser
+// Signed URLs expire (SIGNED_URL_TTL_SECONDS, default 1 hour) and the browser
 // only learns a URL is dead when the request 403s. The feed calls this to mint
 // fresh URLs for posts whose attachments stopped loading, so old attachments
 // recover instead of breaking permanently.
