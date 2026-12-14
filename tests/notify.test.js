@@ -34,7 +34,9 @@ function makeFakeSupabase(state) {
       for (const r of rows) {
         const rec = { ...r };
         if (name === 'push_subscriptions' && rec.id == null) rec.id = (state._id = (state._id||0)+1);
-        if (rec.created_at == null) rec.created_at = new Date().toISOString();
+        // Monotonic clock: ties in created_at make the fake DB's stable-sort
+        // assertion flaky when several inserts share the same millisecond.
+        if (rec.created_at == null) rec.created_at = new Date(state._clock = (state._clock || Date.now()) + 1).toISOString();
         t.push(rec);
       }
       return { data: rows, error: null };
@@ -48,7 +50,9 @@ function makeFakeSupabase(state) {
         else {
           const rec = { ...r };
           if (name === 'push_subscriptions' && rec.id == null) rec.id = (state._id = (state._id||0)+1);
-          if (rec.created_at == null) rec.created_at = new Date().toISOString();
+          // Monotonic clock: ties in created_at make the fake DB's stable-sort
+        // assertion flaky when several inserts share the same millisecond.
+        if (rec.created_at == null) rec.created_at = new Date(state._clock = (state._clock || Date.now()) + 1).toISOString();
           t.push(rec);
         }
       }
