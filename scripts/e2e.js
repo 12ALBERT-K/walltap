@@ -61,6 +61,7 @@ async function main() {
   console.log(`\nTarget: ${BASE}\n`);
   const A = await makeUser("a");
   const B = await makeUser("b");
+  const C = await makeUser("c");
 
   console.log("Auth gate");
   let r = await fetch(`${BASE}/api/posts`);
@@ -80,6 +81,40 @@ async function main() {
   check(!!post.id, "response carries an id");
   check(post.authorId === A.id, "authorId is the caller");
   check(post.author === "e2ea", `author derived from metadata (got ${JSON.stringify(post.author)})`);
+
+  // Outbox retries reuse the client UUID; the second POST must be a no-op.
+  const idemId = require("crypto").randomUUID();
+  r = await fetch(`${BASE}/api/posts`, {
+    method: "POST", headers: { ...auth(A), "Content-Type": "application/json" },
+    body: JSON.stringify({ id: idemId, text: "idempotent retry" }),
+  });
+  const idemFirst = await r.json().catch(() => ({}));
+  check(r.status === 201 && idemFirst.id === idemId, `POST with client id -> 201 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/posts`, {
+    method: "POST", headers: { ...auth(A), "Content-Type": "application/json" },
+    body: JSON.stringify({ id: idemId, text: "idempotent retry" }),
+  });
+  const idemSecond = await r.json().catch(() => ({}));
+  check(r.status === 200 && idemSecond.id === idemId, `duplicate id -> 200 existing post (got ${r.status})`);
+  r = await fetch(`${BASE}/api/posts`, {
+    method: "POST", headers: { ...auth(B), "Content-Type": "application/json" },
+    body: JSON.stringify({ id: idemId, text: "stolen id" }),
+  });
+  check(r.status === 409, `different author reusing id -> 409 (got ${r.status})`);
+
+  // Concurrent retries with a fresh id must resolve to a single post.
+  const raceId = require("crypto").randomUUID();
+  const raceOpts = {
+    method: "POST", headers: { ...auth(A), "Content-Type": "application/json" },
+    body: JSON.stringify({ id: raceId, text: "concurrent idempotent retry" }),
+  };
+  const raceResults = await Promise.all([
+    fetch(`${BASE}/api/posts`, raceOpts),
+    fetch(`${BASE}/api/posts`, raceOpts),
+  ]);
+  const raceStatuses = raceResults.map(x => x.status).sort();
+  check(raceStatuses[0] === 200 && raceStatuses[1] === 201,
+    `concurrent duplicate id -> 200 + 201 (got ${raceStatuses.join(", ")})`);
 
   r = await fetch(`${BASE}/api/posts`, { headers: auth(B) });
   const feed = await r.json();
@@ -249,6 +284,89 @@ async function main() {
     check(allowed >= 30, `limiter allowed ~max posts before throttling (allowed ${allowed})`);
     check(retryAfter !== null && +retryAfter > 0 && +retryAfter <= 60,
       `429 carries a sane Retry-After (${retryAfter})`);
+  }
+
+  console.log("\nReactions / replies / edits");
+  const reactFd = new FormData();
+  reactFd.append("text", "react target " + STAMP);
+  r = await fetch(`${BASE}/api/posts`, { method: "POST", headers: auth(B), body: reactFd });
+  const reactPost = await r.json().catch(() => ({}));
+  check(r.status === 201 && !!reactPost.id, `reaction target created (got ${r.status})`);
+  if (reactPost.id) {
+    r = await fetch(`${BASE}/api/posts/${reactPost.id}/reactions`, {
+      method: "POST", headers: { ...auth(A), "Content-Type": "application/json" },
+      body: JSON.stringify({ emoji: "\uD83D\uDD25" }),
+    });
+    const reacted = await r.json().catch(() => ({}));
+    check(r.status === 200 && (reacted.reactions || []).some(x => x.emoji === "\uD83D\uDD25"), `reaction added (got ${r.status})`);
+    r = await fetch(`${BASE}/api/posts/${reactPost.id}/reactions`, {
+      method: "POST", headers: { ...auth(A), "Content-Type": "application/json" },
+      body: JSON.stringify({ emoji: "\uD83D\uDD25" }),
+    });
+    const unreacted = await r.json().catch(() => ({}));
+    check(r.status === 200 && !(unreacted.reactions || []).some(x => x.emoji === "\uD83D\uDD25"), `reaction toggled off (got ${r.status})`);
+    check(unreacted.reacted === false, "toggle reports removed");
+
+    const replyFd = new FormData();
+    replyFd.append("text", "a reply");
+    replyFd.append("replyTo", reactPost.id);
+    r = await fetch(`${BASE}/api/posts`, { method: "POST", headers: auth(A), body: replyFd });
+    const replyPost = await r.json().catch(() => ({}));
+    check(r.status === 201 && replyPost.replyTo && replyPost.replyTo.id === reactPost.id, `reply carries quote (got ${r.status})`);
+
+    r = await fetch(`${BASE}/api/posts/${reactPost.id}/edit`, {
+      method: "POST", headers: { ...auth(B), "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "edited target " + STAMP }),
+    });
+    const edited = await r.json().catch(() => ({}));
+    check(r.status === 200 && edited.text === "edited target " + STAMP && !!edited.editedAt, `author edit succeeds (got ${r.status})`);
+    r = await fetch(`${BASE}/api/posts/${reactPost.id}/edit`, {
+      method: "POST", headers: { ...auth(C), "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hijacked" }),
+    });
+    check(r.status === 403, `non-author cannot edit -> 403 (got ${r.status})`);
+  }
+
+  console.log("\nRooms");
+  r = await fetch(`${BASE}/api/rooms`, {
+    method: "POST", headers: { ...auth(A), "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "e2e room " + STAMP }),
+  });
+  const room = await r.json().catch(() => ({}));
+  check(r.status === 201 && !!room.room?.id, `POST /api/rooms -> 201 (got ${r.status})`);
+  if (room.room?.id) {
+    r = await fetch(`${BASE}/api/rooms/join`, {
+      method: "POST", headers: { ...auth(B), "Content-Type": "application/json" },
+      body: JSON.stringify({ code: room.room.inviteCode }),
+    });
+    check(r.status === 200, `member join room -> 200 (got ${r.status})`);
+
+    const roomFd = new FormData();
+    roomFd.append("text", "room hello");
+    roomFd.append("room", room.room.id);
+    roomFd.append("files", new Blob(["room file"], { type: "text/plain" }), "room.txt");
+    r = await fetch(`${BASE}/api/posts`, { method: "POST", headers: auth(A), body: roomFd });
+    const roomPost = await r.json().catch(() => ({}));
+    check(r.status === 201, `POST room message+file -> 201 (got ${r.status})`);
+    check(roomPost.roomId === room.room.id, "room post carries roomId");
+    check((roomPost.files || []).length === 1, "room post carries attachment");
+
+    const badRoom = new FormData();
+    badRoom.append("text", "outsider");
+    badRoom.append("room", room.room.id);
+    r = await fetch(`${BASE}/api/posts`, { method: "POST", headers: auth(C), body: badRoom });
+    check(r.status === 404, `outsider cannot post to room -> 404 (got ${r.status})`);
+
+    r = await fetch(`${BASE}/api/posts?room=${encodeURIComponent(room.room.id)}`, { headers: auth(B) });
+    const roomFeed = await r.json().catch(() => []);
+    check(r.status === 200 && Array.isArray(roomFeed) && roomFeed.some(p => p.id === roomPost.id), "member can read room feed");
+    r = await fetch(`${BASE}/api/posts?room=${encodeURIComponent(room.room.id)}`, { headers: auth(C) });
+    check(r.status === 404, `outsider cannot read room feed -> 404 (got ${r.status})`);
+
+    r = await fetch(`${BASE}/api/posts/${roomPost.id}`, { headers: auth(B) });
+    check(r.status === 200, `member can fetch room post by id -> 200 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/posts/${roomPost.id}`, { headers: auth(C) });
+    check(r.status === 404, `outsider cannot fetch room post by id -> 404 (got ${r.status})`);
   }
 
   console.log("\nCleanup");

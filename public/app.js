@@ -29,6 +29,10 @@ const micBtn      = document.getElementById("mic-btn");
 const toast       = document.getElementById("toast");
 const fileInput   = document.getElementById("file-input");
 const fileLabel   = document.getElementById("file-label");
+const replyBar = document.getElementById("reply-bar");
+const replyBarText = document.getElementById("reply-bar-text");
+const replyBarCancel = document.getElementById("reply-bar-cancel");
+const outboxStatus = document.getElementById("outbox-status");
 const authOverlay = document.getElementById("auth-overlay");
 const authSubtitle = document.getElementById("auth-subtitle");
 const authEmail   = document.getElementById("auth-email");
@@ -148,6 +152,9 @@ let publicUnread = 0;
 let feedEpoch = 0;
 let roomInfoOpen = false;
 let lastReadPing = 0;
+let roomReadState = {}; // roomId -> { userId: lastReadAtMs }
+let typingTimers = {};  // roomId -> { userId: timeoutId }
+let lastTypingSent = 0;
 
 let recorder    = null;
 let recChunks   = [];
@@ -155,6 +162,9 @@ let recMime     = "";
 let recTimer    = null;
 let recSeconds  = 0;
 const localIds  = new Set();
+let replyToPost = null;
+let outboxFlushing = false;
+const REACTION_EMOJIS = ["👍","❤️","😂","😮","😢","🔥"];
 
 // ── Calls state (Phase 3) ────────────────────────────────────
 // Default ICE servers; replaced with the server's list (which may include
@@ -344,12 +354,44 @@ async function refreshAttachmentUrls(postIds) {
 //  createPostElement(post)
 //  Builds a complete <section class="post"> DOM node.
 // ============================================================
+function renderReactions(post) {
+  const wrap = document.createElement("div");
+  wrap.className = "reactions";
+  (post.reactions || []).forEach(r => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "reaction-chip" + ((post.myReactions || []).includes(r.emoji) ? " mine" : "");
+    b.textContent = `${r.emoji} ${r.count}`;
+    b.title = "React";
+    b.addEventListener("click", () => toggleReaction(post.id, r.emoji));
+    wrap.appendChild(b);
+  });
+  return wrap;
+}
+
+function renderReplyQuote(post) {
+  if (!post.replyTo) return null;
+  const q = document.createElement("div");
+  q.className = "reply-quote";
+  const who = document.createElement("strong");
+  who.textContent = post.replyTo.author || "message";
+  const txt = document.createElement("div");
+  txt.textContent = post.replyTo.text || "(attachment)";
+  q.appendChild(who); q.appendChild(txt);
+  q.addEventListener("click", () => {
+    const target = feed.querySelector(`[data-id="${CSS.escape(post.replyTo.id)}"]`);
+    if (target) target.scrollIntoView({ block: "center", behavior: "smooth" });
+  });
+  return q;
+}
+
 function createPostElement(post) {
   const section = document.createElement("section");
   section.classList.add("post");
   section.dataset.id = post.id;
   section.dataset.author = post.author;
   section.dataset.ts = post.timestamp;
+  section.dataset.authorId = post.authorId || "";
   const isOwn = currentUserId && post.authorId === currentUserId;
   if (isOwn) section.classList.add("own");
 
@@ -361,10 +403,19 @@ function createPostElement(post) {
   const bubble = document.createElement("div");
   bubble.classList.add("bubble");
 
+  const quote = renderReplyQuote(post);
+  if (quote) bubble.appendChild(quote);
+
   if (post.text) {
     const textEl = document.createElement("p");
     textEl.classList.add("post-text");
     textEl.innerHTML = renderPostText(post.text);
+    if (post.editedAt) {
+      const ed = document.createElement("span");
+      ed.className = "edited-mark";
+      ed.textContent = "(edited)";
+      textEl.appendChild(ed);
+    }
     bubble.appendChild(textEl);
   }
 
@@ -413,23 +464,53 @@ function createPostElement(post) {
     });
   }
 
+  const reactions = renderReactions(post);
+  if ((post.reactions || []).length) bubble.appendChild(reactions);
+
+  const picker = document.createElement("div");
+  picker.className = "reaction-picker";
+  REACTION_EMOJIS.forEach(emoji => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "reaction-pick"; b.textContent = emoji; b.title = `React ${emoji}`;
+    b.addEventListener("click", () => toggleReaction(post.id, emoji));
+    picker.appendChild(b);
+  });
+  bubble.appendChild(picker);
+
   const meta = document.createElement("div");
   meta.classList.add("post-meta");
+
+  const actions = document.createElement("div");
+  actions.className = "post-actions";
+  const replyBtn = document.createElement("button");
+  replyBtn.type = "button"; replyBtn.className = "post-action"; replyBtn.textContent = "Reply";
+  replyBtn.addEventListener("click", () => setReplyTo(post));
+  actions.appendChild(replyBtn);
+  if (isOwn && Date.now() - Number(post.timestamp) <= 10 * 60 * 1000 && post.text) {
+    const editBtn = document.createElement("button");
+    editBtn.type = "button"; editBtn.className = "post-action"; editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => startEditPost(post, section));
+    actions.appendChild(editBtn);
+  }
+  meta.appendChild(actions);
 
   const timeEl = document.createElement("span");
   timeEl.textContent = formatTime(post.timestamp);
   meta.appendChild(timeEl);
+  if (post.editedAt) {
+    const ed = document.createElement("span"); ed.className = "edited-mark"; ed.textContent = "edited"; meta.appendChild(ed);
+  }
 
   const ticks = document.createElement("span");
   ticks.classList.add("post-ticks");
-  if (isOwn) ticks.textContent = "✓";
+  if (isOwn) ticks.textContent = "\u2713";
   meta.appendChild(ticks);
 
   if (isOwn) {
     const deleteBtn = document.createElement("button");
     deleteBtn.classList.add("post-delete");
     deleteBtn.title = "Erase this post";
-    deleteBtn.textContent = "✕";
+    deleteBtn.textContent = "\u2715";
     deleteBtn.setAttribute("aria-label", "Delete post");
     deleteBtn.addEventListener("click", () => {
       localIds.add(post.id);
@@ -437,7 +518,6 @@ function createPostElement(post) {
     });
     meta.appendChild(deleteBtn);
   }
-
   bubble.appendChild(meta);
   section.appendChild(bubble);
   return section;
@@ -566,7 +646,8 @@ async function loadPosts() {
     rebuildDecorations();
     syncEmptyState();
     scrollToBottom(false);
-    if (roomId && document.visibilityState === "visible") markRoomReadSoon(roomId);
+    if (roomId && document.visibilityState === "visible") markRoomReadSoon(roomId, true);
+    if (roomId) applyReadReceipts(roomId);
 
   } catch (err) {
     console.error("loadPosts failed:", err);
@@ -621,6 +702,265 @@ async function loadOlderPosts() {
 }
 
 
+function setReplyTo(post) {
+  replyToPost = post ? { id: post.id, author: post.author, text: (post.text || "").slice(0, 80) } : null;
+  if (replyBar) {
+    replyBar.classList.toggle("show", !!replyToPost);
+    if (replyBarText) replyBarText.textContent = replyToPost ? `Replying to ${replyToPost.author}: ${replyToPost.text || "(attachment)"}` : "";
+  }
+  input.focus();
+}
+if (replyBarCancel) replyBarCancel.addEventListener("click", () => setReplyTo(null));
+
+async function toggleReaction(postId, emoji) {
+  try {
+    const res = await apiFetch(`/api/posts/${postId}/reactions`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ emoji }),
+    });
+    if (!res.ok) return;
+    const data = await parseJsonSafe(res);
+    applyReactionUpdate(postId, data.reactions || [], data.myReactions || []);
+  } catch (_) {}
+}
+
+function applyReactionUpdate(postId, reactions, myReactions) {
+  const section = feed.querySelector(`[data-id="${CSS.escape(postId)}"]`);
+  if (!section) return;
+  const existing = section.querySelector(".reactions");
+  const postLike = { id: postId, reactions, myReactions };
+  const next = renderReactions(postLike);
+  if (existing) existing.replaceWith(next); else {
+    const picker = section.querySelector(".reaction-picker");
+    if (picker && next.childNodes.length) picker.before(next);
+  }
+  if (existing && !next.childNodes.length) next.remove();
+  // update mine state on chips
+  section.querySelectorAll(".reaction-chip").forEach(chip => {
+    const em = Array.from(chip.textContent || "")[0];
+    chip.classList.toggle("mine", (myReactions || []).includes(em));
+  });
+}
+
+async function startEditPost(post, section) {
+  const next = window.prompt("Edit message", post.text || "");
+  if (next == null) return;
+  const text = next.trim();
+  if (!text || text === post.text) return;
+  try {
+    const res = await apiFetch(`/api/posts/${post.id}/edit`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text })
+    });
+    if (!res.ok) { const e = await parseJsonSafe(res); showToast(e.error || "Could not edit post."); return; }
+    const updated = await parseJsonSafe(res);
+    const fresh = createPostElement(updated);
+    section.replaceWith(fresh);
+    applyReadReceipts(currentRoomId);
+  } catch (_) { showToast("Could not edit post."); }
+}
+
+// ============================================================
+//  Offline outbox helpers (Phase 1)
+// ============================================================
+function buildPostForm(payload, id) {
+  const fd = new FormData();
+  if (id) fd.append("id", id);
+  if (payload.text) fd.append("text", payload.text);
+  if (payload.roomId) fd.append("room", payload.roomId);
+  if (payload.replyTo) fd.append("replyTo", payload.replyTo);
+  (payload.files || []).forEach(f => fd.append("files", f.blob || f, f.name || "attachment"));
+  return fd;
+}
+
+function clearComposer() {
+  input.value = "";
+  input.style.height = "auto";
+  fileLabel.classList.remove("has-file");
+  clearAttachments();
+  setReplyTo(null);
+  updateSendBtn();
+}
+
+function removePendingPost(id, revoke = true) {
+  const section = feed.querySelector(`[data-id="${CSS.escape(id)}"][data-pending="1"]`);
+  if (!section) return;
+  if (revoke && section._objectUrls) section._objectUrls.forEach(url => URL.revokeObjectURL(url));
+  section.remove();
+  rebuildDecorations();
+  syncEmptyState();
+}
+
+function renderPendingPost(item) {
+  const files = (item.files || []).map(f => {
+    const url = URL.createObjectURL(f.blob);
+    return { filename: f.name, original: f.name, size: f.size, mimetype: f.type, url };
+  });
+  const section = createPostElement({
+    id: item.id,
+    text: item.text,
+    author: currentUser || "you",
+    authorId: currentUserId,
+    roomId: item.roomId,
+    timestamp: item.createdAt,
+    files,
+    reactions: [],
+    myReactions: [],
+  });
+  section._objectUrls = files.map(f => f.url);
+  section.classList.add("pending");
+  section.dataset.pending = "1";
+  const ticks = section.querySelector(".post-ticks");
+  if (ticks) ticks.textContent = "queued";
+  const picker = section.querySelector(".reaction-picker");
+  if (picker) picker.remove();
+  const actions = section.querySelector(".post-actions");
+  if (actions) actions.remove();
+  const del = section.querySelector(".post-delete");
+  if (del && window.WalltapOutbox) {
+    const fresh = del.cloneNode(true);
+    fresh.title = "Cancel queued post";
+    fresh.setAttribute("aria-label", "Cancel queued post");
+    fresh.addEventListener("click", async () => {
+      try { await WalltapOutbox.remove(item.id); } catch (_) {}
+      removePendingPost(item.id);
+      await updateOutboxStatus();
+      showToast("Queued post cancelled.");
+    });
+    del.replaceWith(fresh);
+  }
+  return section;
+}
+
+async function queuePost(payload) {
+  if (!window.WalltapOutbox) { showToast("Offline queue is unavailable."); return null; }
+  const item = await WalltapOutbox.enqueue({
+    ...payload,
+    id: WalltapOutbox.newId(),
+    authorId: currentUserId,
+    createdAt: Date.now(),
+  });
+  localIds.add(item.id);
+  appendPost(renderPendingPost(item));
+  await updateOutboxStatus();
+  await requestOutboxSync();
+  showToast("Saved offline - sending when you're back.");
+  return item;
+}
+
+function composerPayload() {
+  return {
+    text: input.value.trim(),
+    roomId: currentRoomId,
+    replyTo: replyToPost && replyToPost.id ? replyToPost.id : null,
+    files: attachments.map(f => ({ name: f.name, type: f.type, size: f.size, blob: f })),
+  };
+}
+
+async function requestOutboxSync() {
+  const reg = await ensureServiceWorker();
+  if (reg && reg.sync && reg.sync.register) {
+    try { await reg.sync.register("walltap-outbox"); } catch (_) {}
+  }
+}
+
+async function updateOutboxStatus() {
+  if (!outboxStatus || !window.WalltapOutbox) return;
+  let n = 0;
+  try { n = await WalltapOutbox.count(item => !item.authorId || item.authorId === currentUserId); } catch (_) {}
+  outboxStatus.textContent = n ? `${n} message${n === 1 ? "" : "s"} queued - sending when online` : "";
+  outboxStatus.classList.toggle("show", n > 0);
+}
+
+function isNetworkError(err) {
+  if (!err) return false;
+  return err.name === "TypeError" || /failed to fetch|networkerror|load failed/i.test(err.message || "");
+}
+
+async function postQueuedPayload(payload, id) {
+  return apiFetch(`/api/posts${payload.roomId ? "?room=" + encodeURIComponent(payload.roomId) : ""}`, {
+    method: "POST",
+    body: buildPostForm(payload, id),
+  });
+}
+
+async function sendQueuedPost(item) {
+  let payload = { ...item };
+  let res = await postQueuedPayload(payload, item.id);
+
+  if (res.status === 401 && supabase) {
+    try {
+      const { data, error } = await supabase.auth.refreshSession();
+      if (!error && data && data.session) {
+        applySession(data.session);
+        res = await postQueuedPayload(payload, item.id);
+      }
+    } catch (_) {}
+  }
+
+  if (res.status === 400) {
+    const body = await parseJsonSafe(res);
+    // A reply target may have been deleted while offline; keep the message by
+    // dropping only the quote, then retry once.
+    if (/reply target/i.test(body.error || "")) {
+      await WalltapOutbox.update(item.id, { replyTo: null });
+      payload = { ...payload, replyTo: null };
+      res = await postQueuedPayload(payload, item.id);
+    } else {
+      const err = new Error(body.error || "Queued post was rejected.");
+      err.permanent = true;
+      throw err;
+    }
+  }
+
+  if (res.status === 409) {
+    const err = new Error("Post id was already used.");
+    err.permanent = true;
+    throw err;
+  }
+  if (!res.ok) {
+    const err = new Error(`Server error ${res.status}`);
+    if (WalltapOutbox.isPermanentStatus(res.status)) err.permanent = true;
+    throw err;
+  }
+  return parseJsonSafe(res);
+}
+
+function replacePendingWithPost(post) {
+  if (!post || !post.id) return;
+  localIds.add(post.id);
+  removePendingPost(post.id, false);
+  if ((post.roomId || null) !== (currentRoomId || null)) {
+    if (post.roomId) {
+      const room = roomById(post.roomId);
+      if (room) room.unread = Math.min(99, (room.unread || 0) + 1);
+    } else {
+      publicUnread = Math.min(99, publicUnread + 1);
+    }
+    renderRoomsBar();
+    return;
+  }
+  if (feed.querySelector(`[data-id="${CSS.escape(post.id)}"]`)) return;
+  appendPost(createPostElement(post));
+  if (post.roomId && document.visibilityState === "visible") markRoomReadSoon(post.roomId);
+}
+
+async function flushOutbox() {
+  if (!window.WalltapOutbox || !currentUserId || !accessToken || outboxFlushing) return;
+  if (navigator.onLine === false) return;
+  outboxFlushing = true;
+  await updateOutboxStatus();
+  try {
+    await WalltapOutbox.flush(
+      sendQueuedPost,
+      item => !item.authorId || item.authorId === currentUserId
+    );
+  } catch (err) {
+    console.error("outbox flush failed:", err);
+  } finally {
+    outboxFlushing = false;
+    await updateOutboxStatus();
+  }
+}
+
 // ============================================================
 //  submitPost()
 // ============================================================
@@ -631,16 +971,26 @@ async function submitPost() {
   const text = input.value.trim();
   if (!text && attachments.length === 0) return;
 
+  const payload = composerPayload();
+
   postBtn.disabled   = true;
   postBtn.classList.add("sending");
 
   try {
-    const formData = new FormData();
-    if (text) formData.append("text", text);
-    attachments.forEach(file => formData.append("files", file));
+    if (navigator.onLine === false) {
+      await queuePost(payload);
+      clearComposer();
+      return;
+    }
 
-    const res = await apiFetch(`/api/posts${currentRoomId ? "?room="+encodeURIComponent(currentRoomId) : ""}`, { method: "POST", body: formData });
+    const id = window.WalltapOutbox ? WalltapOutbox.newId() : undefined;
+    const res = await postQueuedPayload(payload, id);
 
+    if (res.status === 503 || res.status === 0) {
+      const err = new Error("Server unavailable");
+      err.offline = true;
+      throw err;
+    }
     if (!res.ok) {
       const { error } = await parseJsonSafe(res);
       throw new Error(error || `Server error ${res.status}`);
@@ -658,14 +1008,21 @@ async function submitPost() {
       appendPost(section);
     }
 
-    input.value       = "";
-    input.style.height = "auto";
-    fileLabel.classList.remove("has-file");
-    clearAttachments();
+    clearComposer();
 
   } catch (err) {
     console.error("submitPost failed:", err);
-    showToast(`Could not post: ${err.message}`);
+    if (err.offline || isNetworkError(err)) {
+      try {
+        await queuePost(payload);
+        clearComposer();
+      } catch (queueErr) {
+        console.error("offline queue failed:", queueErr);
+        showToast("Could not save offline - please try again.");
+      }
+    } else {
+      showToast(`Could not post: ${err.message}`);
+    }
   } finally {
     postBtn.disabled         = false;
     postBtn.classList.remove("sending");
@@ -942,32 +1299,111 @@ async function loadRooms() {
       myRooms = (data && Array.isArray(data.rooms)) ? data.rooms : [];
       if (currentRoomId && !roomById(currentRoomId)) {
         currentRoomId = null; feedEpoch++; clearFeed(); loadPosts();
+      } else if (currentRoomId) {
+        loadRoomReadState(currentRoomId);
       }
     }
   } catch (_) {}
   renderRoomsBar();
 }
 
-function markRoomRead(roomId) {
-  apiFetch(`/api/rooms/${roomId}/read`, { method: "POST" }).catch(() => {});
+function markRoomRead(roomId, upTo) {
+  const body = upTo ? JSON.stringify({ upTo }) : undefined;
+  apiFetch(`/api/rooms/${roomId}/read`, {
+    method: "POST",
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body,
+  }).catch(() => {});
 }
-function markRoomReadSoon(roomId) {
+function latestVisiblePostTs(roomId) {
+  if (roomId !== currentRoomId) return 0;
+  let max = 0;
+  feed.querySelectorAll("section.post").forEach(el => {
+    const ts = Number(el.dataset.ts || 0);
+    if (ts > max) max = ts;
+  });
+  return max;
+}
+function markRoomReadSoon(roomId, force) {
   const now = Date.now();
-  if (now - lastReadPing < 5000) return;
+  if (!force && now - lastReadPing < 5000) return;
   lastReadPing = now;
-  markRoomRead(roomId);
+  markRoomRead(roomId, latestVisiblePostTs(roomId));
+}
+
+function setRoomReadState(roomId, userId, upTo) {
+  if (!roomId || !userId) return;
+  const ts = Number(upTo) || 0;
+  const room = (roomReadState[roomId] = roomReadState[roomId] || {});
+  if (ts > (room[userId] || 0)) room[userId] = ts;
+}
+function roomSeenByOther(roomId, ts) {
+  const state = roomReadState[roomId] || {};
+  for (const [uid, seenAt] of Object.entries(state)) {
+    if (uid !== currentUserId && Number(seenAt) >= Number(ts)) return true;
+  }
+  return false;
+}
+function applyReadReceipts(roomId) {
+  if (!roomId || roomId !== currentRoomId) return;
+  feed.querySelectorAll("section.post.own:not([data-pending=\"1\"])").forEach(section => {
+    const ticks = section.querySelector(".post-ticks");
+    if (!ticks) return;
+    const seen = roomSeenByOther(roomId, Number(section.dataset.ts || 0));
+    ticks.textContent = seen ? "✓✓" : "✓";
+    ticks.classList.toggle("seen", seen);
+  });
+}
+
+function clearTyping(roomId, userId) {
+  const room = typingTimers[roomId];
+  if (!room) return;
+  if (userId) {
+    clearTimeout(room[userId]);
+    delete room[userId];
+  } else {
+    Object.values(room).forEach(clearTimeout);
+    typingTimers[roomId] = {};
+  }
+  renderTypingStatus(roomId);
+}
+function renderTypingStatus(roomId) {
+  if (!typingStatus) return;
+  if (roomId !== currentRoomId) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); return; }
+  const names = Object.keys((typingTimers[roomId] || {}))
+    .map(uid => (presenceState[uid] && presenceState[uid].name) || "Someone")
+    .filter((v, i, a) => a.indexOf(v) === i);
+  if (!names.length) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); return; }
+  typingStatus.textContent = names.length === 1 ? `${names[0]} is typing...` : `${names.slice(0, 2).join(", ")} are typing...`;
+  typingStatus.classList.add("show");
+}
+function noteTyping(roomId, userId) {
+  if (!roomId || !userId || userId === currentUserId) return;
+  const room = (typingTimers[roomId] = typingTimers[roomId] || {});
+  clearTimeout(room[userId]);
+  room[userId] = setTimeout(() => clearTyping(roomId, userId), 3000);
+  renderTypingStatus(roomId);
+}
+async function sendTyping() {
+  if (!currentRoomId) return;
+  const now = Date.now();
+  if (now - lastTypingSent < 2000) return;
+  lastTypingSent = now;
+  try { await apiFetch(`/api/rooms/${currentRoomId}/typing`, { method: "POST" }); } catch (_) {}
 }
 
 async function switchRoom(roomId) {
   if (roomId === currentRoomId) return;
-  if (currentRoomId) markRoomRead(currentRoomId);
+  if (currentRoomId) markRoomRead(currentRoomId, latestVisiblePostTs(currentRoomId));
+  clearTyping(currentRoomId);
   currentRoomId = roomId;
   feedEpoch++;
   clearFeed();
-  if (roomId) { const r = roomById(roomId); if (r) r.unread = 0; markRoomRead(roomId); }
-  else publicUnread = 0;
+  if (roomId) { const r = roomById(roomId); if (r) r.unread = 0; markRoomReadSoon(roomId, true); loadRoomReadState(roomId); }
+  else { publicUnread = 0; if (typingStatus) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); } }
   renderRoomsBar();
   await loadPosts();
+  if (roomId) applyReadReceipts(roomId);
 }
 
 function openRoomsModal() {
@@ -1049,12 +1485,24 @@ async function openRoomInfo() {
   await refreshRoomMembers();
 }
 
+async function loadRoomReadState(roomId) {
+  if (!roomId) return;
+  try {
+    const res = await apiFetch(`/api/rooms/${roomId}/members`);
+    if (!res.ok) return;
+    const data = await parseJsonSafe(res);
+    for (const m of ((data && data.members) || [])) setRoomReadState(roomId, m.userId, m.lastReadAt);
+    if (roomId === currentRoomId) applyReadReceipts(roomId);
+  } catch (_) {}
+}
+
 async function refreshRoomMembers() {
   const r = currentRoom(); if (!r) return;
   try {
     const res = await apiFetch(`/api/rooms/${r.id}/members`);
     if (!res.ok) return;
     const data = await parseJsonSafe(res);
+    for (const m of ((data && data.members) || [])) setRoomReadState(r.id, m.userId, m.lastReadAt);
     roomInfoMembers.textContent = "";
     for (const m of ((data && data.members) || [])) {
       const row = document.createElement("div");
@@ -1143,7 +1591,25 @@ async function handleRoomActivity(payload) {
       if (epoch !== feedEpoch || currentRoomId !== payload.roomId) return;
       appendPost(createPostElement(post));
       if (document.visibilityState === "visible") markRoomReadSoon(payload.roomId);
+      applyReadReceipts(payload.roomId);
     } catch (_) {}
+  } else if (payload.kind === "read") {
+    if (payload.userId && payload.userId !== currentUserId) clearTyping(payload.roomId, payload.userId);
+    setRoomReadState(payload.roomId, payload.userId, payload.upTo);
+    applyReadReceipts(payload.roomId);
+  } else if (payload.kind === "typing") {
+    noteTyping(payload.roomId, payload.userId);
+  } else if (payload.kind === "reaction" || payload.kind === "edited") {
+    if (payload.roomId !== currentRoomId || !payload.postId) return;
+    if (feed.querySelector(`[data-id="${CSS.escape(payload.postId)}"]`)) {
+      try {
+        const res = await apiFetch(`/api/posts/${payload.postId}`);
+        if (!res.ok) return;
+        const post = await parseJsonSafe(res);
+        const section = feed.querySelector(`[data-id="${CSS.escape(payload.postId)}"]`);
+        if (section) { section.replaceWith(createPostElement(post)); applyReadReceipts(payload.roomId); }
+      } catch (_) {}
+    }
   } else if (payload.kind === "deleted") {
     if (payload.roomId !== currentRoomId) return;
     const section = feed.querySelector(`[data-id="${payload.postId}"]`);
@@ -1229,6 +1695,7 @@ input.addEventListener("input", () => {
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 130) + "px";
   updateSendBtn();
+  if (input.value.trim()) sendTyping();
 });
 
 
@@ -1349,6 +1816,8 @@ function enterApp() {
   connectRealtime();
   connectCalls();
   loadIceServers().catch(() => {});
+  updateOutboxStatus();
+  flushOutbox();
   logEvent("page_view");
 }
 
@@ -1941,6 +2410,18 @@ function connectRealtime() {
       if (!section) return;
       section.classList.add("erasing");
       setTimeout(() => { section.remove(); rebuildDecorations(); syncEmptyState(); }, 230);
+    })
+    .on("broadcast", { event: "post-reacted" }, ({ payload }) => {
+      if (currentRoomId || !payload || !payload.postId) return;
+      applyReactionUpdate(payload.postId, payload.reactions || [], []);
+    })
+    .on("broadcast", { event: "post-edited" }, ({ payload }) => {
+      if (currentRoomId || !payload || !payload.id) return;
+      const section = feed.querySelector(`[data-id="${CSS.escape(payload.id)}"]`);
+      if (!section) return;
+      const textEl = section.querySelector(".post-text");
+      if (textEl) { textEl.innerHTML = renderPostText(payload.text || "") + ' <span class="edited-mark">(edited)</span>'; }
+      section.dataset.editedAt = payload.editedAt || "";
     })
     .on("broadcast", { event: "room-activity" }, ({ payload }) => {
       handleRoomActivity(payload);
@@ -2558,6 +3039,7 @@ if (supabase) {
   supabase.auth.onAuthStateChange((_event, session) => {
     applySession(session);
     if (session && currentUser) headerUser.textContent = currentUser;
+    if (session) flushOutbox(); else updateOutboxStatus();
   });
 }
 
@@ -2617,6 +3099,26 @@ window.addEventListener("orientationchange", syncHeaderHeight);
 syncHeaderHeight();
 
 // ── Init ─────────────────────────────────────────────────────
+window.addEventListener("online", flushOutbox);
+window.addEventListener("walltap:outbox-change", updateOutboxStatus);
+window.addEventListener("walltap:outbox-sent", (e) => {
+  replacePendingWithPost(e.detail && e.detail.post);
+  showToast("Queued message sent.");
+  flushOutbox();
+});
+window.addEventListener("walltap:outbox-failed", (e) => {
+  removePendingPost(e.detail && e.detail.item && e.detail.item.id);
+  showToast("Queued message could not be sent and was removed.");
+  updateOutboxStatus();
+});
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data && e.data.type === "walltap-flush-outbox") flushOutbox();
+  });
+}
+setInterval(() => { if (navigator.onLine !== false) flushOutbox(); }, 60000);
+updateOutboxStatus();
+
 syncAuthToggle();
 updateSendBtn();
 if (isRecoveryLink) enterRecoveryMode();

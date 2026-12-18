@@ -49,3 +49,22 @@ self.addEventListener("notificationclick", (event) => {
     if (clients.openWindow) await clients.openWindow(url);
   })());
 });
+
+// Background sync is only a nudge: the page owns the auth token and IndexedDB
+// queue, so it does the actual POST when the browser wakes this tag up.
+async function nudgeClientsToFlush() {
+  const all = await clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const client of all) {
+    try { client.postMessage({ type: "walltap-flush-outbox" }); } catch (_) {}
+  }
+}
+
+self.addEventListener("sync", (event) => {
+  if (event.tag === "walltap-outbox") event.waitUntil(nudgeClientsToFlush());
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "walltap-flush-outbox") {
+    event.waitUntil(nudgeClientsToFlush());
+  }
+});

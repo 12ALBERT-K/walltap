@@ -141,12 +141,8 @@ grants all privileges on new objects in `public` to `anon` by default.
 
 Unfixed, and worth knowing before this meets real traffic:
 
-- **`GET /api/posts` has no pagination and signs every attachment on every
-  request** (`rowToPost` → `createSignedUrl` per file). At PostgREST's 1000-row
-  ceiling that is up to ~1,000 concurrent Storage calls per page load, and this
-  endpoint is not rate limited. Expect trouble well before 1,000 posts.
-- **The feed renders every post** with no virtualisation, and does one DOM query
-  per post while loading.
+- **`GET /api/posts` is paged (`limit`, default 50, max 200; `before=<timestamp>` for older pages) but still signs every attachment on every request** (`rowToPost` → `createSignedUrl` per file). Large pages can still fan out into many Storage signing calls.
+- **The feed renders every loaded post** with no virtualisation, and does DOM work per post while loading.
 - **Signed URLs are short-lived (1 hour by default).** Attachments are re-signed
   on demand through `POST /api/posts/refresh-files` when they expire, so old
   posts recover instead of breaking permanently.
@@ -188,7 +184,8 @@ More detail in [`ROADMAP.md`](ROADMAP.md).
 - Once joined, a member can switch between Public and their rooms freely; room content is only returned to members (non-member/missing room returns the same 404).
 - Room posts use a content-free realtime signal (`room-activity`) on the existing private `board` channel; clients fetch the post via a membership-checked endpoint.
 - Owners can rotate the invite code, remove members, or delete the room. Deleting/closing a room soft-deletes its posts and moves files to `deleted/`.
-- Room schema is created by `initSchema()` on server start (service-role only: `rooms`, `room_members`, `posts.room_id`).
+- Rooms also carry low-friction chat state: throttled typing signals, read markers (`last_read_at`, surfaced as seen ticks), reactions, reply quotes, and a 10-minute author edit window. Room reactions/edits stay content-free in realtime; clients refetch the single post through the membership-checked endpoint.
+- Room schema is created by `initSchema()` on server start (service-role only: `rooms`, `room_members`, `posts.room_id`, `posts.reply_to`, `posts.edited_at`, `post_reactions`).
 
 ## Environment variables
 
@@ -234,6 +231,12 @@ them to the browser or the admin dashboard.
 - `public/manifest.webmanifest` plus `public/icon-192.png` and
   `public/icon-512.png` make the app installable. The manifest is served as
   `application/manifest+json`.
+- **Offline outbox:** `public/outbox.js` stores posts that are sent while offline
+  (or when the network fails) in IndexedDB. Each retry reuses the original client
+  UUID, which `POST /api/posts` treats as idempotent, so reconnects cannot
+  double-post. The queued message appears in the feed as “queued”; a background
+  sync tag and the `online` event ask the open page to flush the queue with
+  exponential backoff.
 
 ## Engagement notifications
 

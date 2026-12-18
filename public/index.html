@@ -347,6 +347,36 @@
     }
     .post.own .post-ticks { color: var(--blue); }
 
+    .post-ticks.seen { color: #53bdeb; }
+    .typing-status {
+      min-height: 1.1em;
+      margin-top: 2px;
+      font-size: .78rem;
+      color: var(--green);
+      font-family: "DM Sans", system-ui, sans-serif;
+      opacity: 0;
+      transition: opacity .15s;
+    }
+    .typing-status.show { opacity: 1; }
+    .reply-quote { border-left: 3px solid var(--green); padding: 2px 0 2px 8px; margin-bottom: 6px; font-size: .78rem; color: var(--base01); background: rgba(0,0,0,.04); border-radius: 4px; }
+    .reply-quote strong { display:block; color: var(--green); font-size:.74rem; }
+    .edited-mark { color: var(--text-sub); font-size: .68rem; margin-left: 4px; }
+    .post-actions { display:flex; gap:.45rem; align-items:center; margin-right:auto; }
+    .post-action { border:none; background:none; color:var(--text-sub); cursor:pointer; font:inherit; font-size:.72rem; padding:0; }
+    .post-action:hover { color: var(--teal-dark); text-decoration: underline; }
+    .reactions { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
+    .reaction-chip { border:1px solid var(--border); background:var(--bg); color:var(--base01); border-radius:999px; padding:1px 7px; font-size:.72rem; cursor:pointer; }
+    .reaction-chip.mine { border-color: var(--green); background: rgba(37,211,102,.12); }
+    .reaction-picker { display:flex; gap:4px; margin-top:6px; flex-wrap:wrap; }
+    .reaction-pick { border:none; background:transparent; cursor:pointer; font-size:1rem; line-height:1; padding:2px; }
+    .reply-bar { display:none; align-items:center; justify-content:space-between; gap:10px; padding:6px 12px; margin:0 0 6px; background:var(--base2); border-left:3px solid var(--green); border-radius:8px; font-size:.8rem; color:var(--base01); }
+    .reply-bar.show { display:flex; }
+    .reply-bar button { border:none; background:none; cursor:pointer; color:var(--text-sub); font-size:1rem; }
+    .outbox-status { display:none; padding:5px 12px; margin:0 0 6px; border-radius:8px; background:var(--base2); color:var(--text-sub); font-size:.76rem; }
+    .outbox-status.show { display:block; }
+    .post.pending { opacity: .72; }
+    .post.pending .post-ticks { color: var(--text-sub); }
+
     /* Erase button — lives inside the meta row */
     .post-delete {
       border: none;
@@ -1102,6 +1132,7 @@
     <div class="header-meta">
       <h1>Walltap</h1>
       <p><span class="online-dot"></span><span id="board-subtitle">online - public board</span></p>
+      <p id="typing-status" class="typing-status" aria-live="polite"></p>
     </div>
     <button id="notify-btn" class="logout-btn" title="Notifications" aria-label="Notifications" style="display:none; position:relative;">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1169,6 +1200,8 @@
 <!-- CHAT TRAY — fixed compose area at the bottom -->
 <div class="tray">
   <div class="tray-inner">
+    <div id="outbox-status" class="outbox-status" aria-live="polite"></div>
+    <div id="reply-bar" class="reply-bar" aria-live="polite"><span id="reply-bar-text"></span><button type="button" id="reply-bar-cancel" aria-label="Cancel reply">&times;</button></div>
     <textarea
       id="post-input"
       placeholder="Type a message"
@@ -1429,6 +1462,8 @@
 <script src="/config.js"></script>
 <!-- supabase-js 2.116.0, self-hosted (public/vendor/) so no third-party script runs on this page -->
 <script src="/vendor/supabase.js"></script>
+<!-- Offline outbox (IndexedDB): must load before app.js -->
+<script src="outbox.js"></script>
 <!-- Frontend logic -->
 <script src="app.js"></script>
 </body>

@@ -33,6 +33,7 @@ async function listProfileIds(supabase) {
 }
 
 async function main() {
+  const dryRun = process.argv.includes("--dry-run");
   if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
     console.error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in .env");
     process.exit(1);
@@ -71,6 +72,12 @@ async function main() {
       "user"
     ).slice(0, 40) || "user";
 
+    if (dryRun) {
+      console.log(`  would create profile for ${u.email || u.id} as ${JSON.stringify(username)}`);
+      created++;
+      continue;
+    }
+
     // ignoreDuplicates, not a plain upsert: the row is only ever created when it
     // is genuinely absent, so a stale/partial `present` set can never overwrite an
     // existing profile's is_admin.
@@ -86,10 +93,10 @@ async function main() {
     created++;
   }
 
-  console.log(`Backfill complete.`);
+  console.log(`Backfill ${dryRun ? "dry-run" : "complete"}.`);
   console.log(`  auth users total   : ${users.length}`);
   console.log(`  profiles already   : ${skipped}`);
-  console.log(`  profiles created   : ${created}`);
+  console.log(`  profiles ${dryRun ? "to create" : "created"}   : ${created}`);
   if (failed) console.log(`  failed to create  : ${failed} (see warnings above)`);
 }
 

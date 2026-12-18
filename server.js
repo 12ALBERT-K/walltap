@@ -137,7 +137,22 @@ const SCHEMA_SQL = `
   REVOKE ALL ON public.recovery_codes FROM anon, authenticated;
 
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS room_id uuid REFERENCES rooms(id) ON DELETE CASCADE;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS reply_to text REFERENCES posts(id) ON DELETE SET NULL;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS edited_at timestamptz;
   CREATE INDEX IF NOT EXISTS posts_room_ts_idx ON posts(room_id, timestamp DESC);
+  CREATE INDEX IF NOT EXISTS posts_public_ts_idx ON posts(timestamp DESC) WHERE room_id IS NULL AND deleted_at IS NULL;
+  CREATE INDEX IF NOT EXISTS posts_reply_to_idx ON posts(reply_to) WHERE reply_to IS NOT NULL;
+
+  CREATE TABLE IF NOT EXISTS post_reactions (
+    post_id    text NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    user_id    uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    emoji      text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (post_id, user_id, emoji)
+  );
+  CREATE INDEX IF NOT EXISTS post_reactions_post_idx ON post_reactions(post_id);
+  ALTER TABLE post_reactions ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.post_reactions FROM anon, authenticated;
 
   -- Defense in depth for direct PostgREST readers: a post_files row is visible
   -- only when its post is public (room_id IS NULL) or the caller is a member of
@@ -774,6 +789,10 @@ function signUrl(name) {
     });
 }
 
+function isUuid(v) {
+  return typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v);
+}
+
 // ── Activity logging (failsafe — never breaks a user request) ──
 async function logEvent(event_type, user_id, metadata = {}) {
   try {
@@ -830,15 +849,63 @@ async function moveFilesAway(postIds) {
   }
 }
 
-async function rowToPost(row, files = []) {
+const REACTION_EMOJIS = new Set(["👍", "❤️", "😂", "😮", "😢", "🔥"]);
+
+async function fetchReactionsByPost(postIds, userId) {
+  const byId = new Map();
+  if (!postIds.length) return byId;
+  const { data, error } = await supabase.from("post_reactions").select("post_id, user_id, emoji").in("post_id", postIds);
+  if (error) throw error;
+  for (const r of (data || [])) {
+    const entry = byId.get(r.post_id) || { counts: {}, mine: [] };
+    entry.counts[r.emoji] = (entry.counts[r.emoji] || 0) + 1;
+    if (userId && r.user_id === userId) entry.mine.push(r.emoji);
+    byId.set(r.post_id, entry);
+  }
+  for (const [id, entry] of byId) {
+    entry.reactions = Object.entries(entry.counts).map(([emoji, count]) => ({ emoji, count })).sort((a,b)=>b.count-a.count);
+    entry.myReactions = entry.mine;
+    byId.set(id, entry);
+  }
+  return byId;
+}
+
+async function fetchReplyTargets(ids) {
+  const byId = new Map();
+  const wanted = [...new Set((ids || []).filter(Boolean))];
+  if (!wanted.length) return byId;
+  const { data, error } = await supabase.from("posts").select("id, author, text, room_id, deleted_at").in("id", wanted);
+  if (error) throw error;
+  for (const r of (data || [])) byId.set(r.id, r);
+  return byId;
+}
+
+function canSeeReply(target, viewerRoomId) {
+  if (!target || target.deleted_at) return false;
+  return (target.room_id || null) === (viewerRoomId || null);
+}
+
+async function rowToPost(row, files = [], extras = {}) {
   const urls = await Promise.all(files.map(f => signUrl(f.file_name)));
+  const r = extras.reactions && extras.reactions.get(row.id);
+  let replyTo = null;
+  if (row.reply_to && extras.replies) {
+    const t = extras.replies.get(row.reply_to);
+    if (canSeeReply(t, row.room_id || null)) {
+      replyTo = { id: t.id, author: t.author, text: String(t.text || "").slice(0, 120) };
+    }
+  }
   return {
     id:        row.id,
     text:      row.text,
     author:    row.author,
     authorId:  row.author_id,
     roomId:    row.room_id || null,
+    replyTo,
+    editedAt:  row.edited_at || null,
     timestamp: row.timestamp,
+    reactions: (r && r.reactions) || [],
+    myReactions: (r && r.myReactions) || [],
     files:     files.map((f, i) => ({
       filename: f.file_name,
       original: f.file_original,
@@ -1074,13 +1141,18 @@ app.get("/api/rooms/:id/members", getLimiter, requireAuth, asyncHandler(async (r
   const me = await membershipOf(req.params.id, req.user.id);
   if (!me) return res.status(404).json({ error: "Room not found." });
   const { data: rows, error } = await supabase
-    .from("room_members").select("user_id, role, joined_at").eq("room_id", req.params.id).order("joined_at", { ascending: true });
+    .from("room_members").select("user_id, role, joined_at, last_read_at").eq("room_id", req.params.id).order("joined_at", { ascending: true });
   if (error) return res.status(500).json({ error: "Could not load members." });
   const ids = (rows || []).map(r => r.user_id);
   const { data: profs } = ids.length ? await supabase.from("profiles").select("id, username").in("id", ids) : { data: [] };
   const names = new Map((profs || []).map(p => [p.id, p.username]));
   res.json({
-    members: (rows || []).map(r => ({ userId: r.user_id, name: names.get(r.user_id) || "member", role: r.role })),
+    members: (rows || []).map(r => ({
+      userId: r.user_id,
+      name: names.get(r.user_id) || "member",
+      role: r.role,
+      lastReadAt: r.last_read_at ? Date.parse(r.last_read_at) : 0,
+    })),
     you: req.user.id
   });
 }));
@@ -1088,8 +1160,32 @@ app.get("/api/rooms/:id/members", getLimiter, requireAuth, asyncHandler(async (r
 app.post("/api/rooms/:id/read", getLimiter, requireAuth, asyncHandler(async (req, res) => {
   const me = await membershipOf(req.params.id, req.user.id);
   if (!me) return res.status(404).json({ error: "Room not found." });
-  await supabase.from("room_members").update({ last_read_at: new Date().toISOString() })
+  const body = req.body || {};
+  let upTo = Date.now();
+  if (body.upTo !== undefined) {
+    const n = Number(body.upTo);
+    if (!Number.isFinite(n) || n < 0) return res.status(400).json({ error: "Invalid read marker." });
+    upTo = Math.floor(n);
+  }
+  const prev = me.last_read_at ? Date.parse(me.last_read_at) : 0;
+  const nextIso = new Date(Math.max(prev, upTo, Date.now())).toISOString();
+  await supabase.from("room_members").update({ last_read_at: nextIso })
     .eq("room_id", req.params.id).eq("user_id", req.user.id);
+  broadcast("room-activity", { roomId: req.params.id, kind: "read", userId: req.user.id, upTo: Date.parse(nextIso) });
+  res.status(204).end();
+}));
+
+const typingLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
+const lastTyping = new Map(); // roomId:userId -> ms
+app.post("/api/rooms/:id/typing", typingLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  const key = `${req.params.id}:${req.user.id}`;
+  const now = Date.now();
+  const prev = lastTyping.get(key) || 0;
+  if (now - prev < 1500) return res.status(204).end();
+  lastTyping.set(key, now);
+  broadcast("room-activity", { roomId: req.params.id, kind: "typing", userId: req.user.id, at: now });
   res.status(204).end();
 }));
 
@@ -1161,14 +1257,17 @@ app.delete("/api/rooms/:id", roomLimiter, requireAuth, asyncHandler(async (req, 
 
 // Membership-checked post fetch (used by room realtime signals).
 app.get("/api/posts/:id", getLimiter, requireAuth, asyncHandler(async (req, res) => {
-  const { data: row } = await supabase
+  const { data: row, error: rowErr } = await supabase
     .from("posts").select("*").eq("id", req.params.id).is("deleted_at", null).maybeSingle();
+  if (rowErr) return res.status(500).json({ error: "Could not load post." });
   if (!row) return res.status(404).json({ error: "Post not found." });
   if (row.room_id && !(await membershipOf(row.room_id, req.user.id))) {
     return res.status(404).json({ error: "Post not found." });
   }
   const files = await fetchFilesByPost([row.id]);
-  res.json(await rowToPost(row, files.get(row.id) || []));
+  const reactions = await fetchReactionsByPost([row.id], req.user.id);
+  const replies = await fetchReplyTargets([row.reply_to]);
+  res.json(await rowToPost(row, files.get(row.id) || [], { reactions, replies }));
 }));
 
 
@@ -1205,8 +1304,11 @@ app.get("/api/posts", getLimiter, requireAuth, asyncHandler(async (req, res) => 
     if (postErr) throw postErr;
     rows.reverse();
 
-    const filesById = await fetchFilesByPost(rows.map(r => r.id));
-    res.json(await Promise.all(rows.map(row => rowToPost(row, filesById.get(row.id) || []))));
+    const postIds = rows.map(r => r.id);
+    const filesById = await fetchFilesByPost(postIds);
+    const reactions = await fetchReactionsByPost(postIds, req.user.id);
+    const replies = await fetchReplyTargets(rows.map(r => r.reply_to));
+    res.json(await Promise.all(rows.map(row => rowToPost(row, filesById.get(row.id) || [], { reactions, replies }))));
   } catch (err) {
     console.error("GET /api/posts failed:", err.stack || err.message);
     res.status(500).json({ error: "Failed to load posts." });
@@ -1277,9 +1379,40 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
     return res.status(400).json({ error: "Post text must be 500 characters or fewer." });
   }
 
-  const id        = crypto.randomUUID();
+  const replyTo = req.body.replyTo ? String(req.body.replyTo) : null;
+  if (replyTo) {
+    const { data: target, error: tErr } = await supabase.from("posts").select("id, room_id, deleted_at").eq("id", replyTo).maybeSingle();
+    if (tErr) return res.status(500).json({ error: "Failed to save post." });
+    if (!canSeeReply(target, roomId)) return res.status(400).json({ error: "Reply target not found." });
+  }
+
+  // Phase 0 idempotency: a client may retry with the same UUID after a timeout.
+  // Same author + same id returns the existing post; a foreign id is rejected.
+  const requestedId = req.body.id || req.get("Idempotency-Key");
+  if (requestedId && !isUuid(requestedId)) {
+    return res.status(400).json({ error: "Invalid post id." });
+  }
+  if (requestedId) {
+    const { data: existing, error: exErr } = await supabase
+      .from("posts").select("*").eq("id", requestedId).maybeSingle();
+    if (exErr) return res.status(500).json({ error: "Failed to save post." });
+    if (existing) {
+      if (existing.author_id && existing.author_id !== req.user.id) {
+        return res.status(409).json({ error: "Post id conflict." });
+      }
+      if (existing.deleted_at) return res.status(409).json({ error: "Post id was already used." });
+      if ((existing.room_id || null) !== roomId) return res.status(409).json({ error: "Post id conflict." });
+      const exFiles = await fetchFilesByPost([existing.id]);
+      const reactions = await fetchReactionsByPost([existing.id], req.user.id);
+      const replies = await fetchReplyTargets([existing.reply_to]);
+      return res.status(200).json(await rowToPost(existing, exFiles.get(existing.id) || [], { reactions, replies }));
+    }
+  }
+
+  const id        = requestedId || crypto.randomUUID();
   const timestamp = Date.now();
   const uploaded  = [];
+  let insertedPost = false;
 
   try {
     // 1. Upload every attachment to Supabase Storage.
@@ -1299,9 +1432,11 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       author:    req.author,
       author_id: req.user.id,
       room_id:   roomId,
+      reply_to:  replyTo || null,
       timestamp
     });
     if (postErr) throw postErr;
+    insertedPost = true;
 
     // 3. Insert the file rows.
     if (uploaded.length) {
@@ -1324,6 +1459,8 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       mimetype: u.mimetype
     }));
     const urls = await Promise.all(uploaded.map(u => signUrl(u.name)));
+    const replies = await fetchReplyTargets([replyTo]);
+    const replyTarget = replyTo ? replies.get(replyTo) : null;
 
     const newPost = {
       id,
@@ -1331,11 +1468,15 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       author:    req.author,
       authorId:  req.user.id,
       roomId,
+      replyTo: canSeeReply(replyTarget, roomId) ? { id: replyTarget.id, author: replyTarget.author, text: String(replyTarget.text || "").slice(0, 120) } : null,
+      editedAt:  null,
       timestamp,
+      reactions: [],
+      myReactions: [],
       files:     fileOuts.map((f, i) => ({ ...f, url: urls[i] || "" }))
     };
 
-    logEvent("message_sent", req.user.id, { text, file_count: files.length, id });
+    logEvent("message_sent", req.user.id, { text, file_count: files.length, id, room_id: roomId });
     if (files.length) {
       logEvent("file_uploaded", req.user.id, { id, file_count: files.length });
     }
@@ -1344,17 +1485,113 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
     if (roomId) broadcast("room-activity", { roomId, postId: id, kind: "created" });
     else        broadcast("post-created", newPost);
     // fire-and-forget push notifications (mentions/messages)
-    const roomName = (roomId && room) ? room.name : null;
     notify.notifyNewPost(supabase, logEvent, newPost, req.author, { roomId, roomName }).catch(() => {});
     res.status(201).json(newPost);
 
   } catch (err) {
-    console.error("POST /api/posts failed:", err.message);
+    console.error("POST /api/posts failed:", { message: err.message, roomId: roomId || null, fileCount: files.length, insertedPost });
+
+    // Two retries with the same client UUID can both miss the pre-check above.
+    // The second insert loses the PK race; return the winning post, never a 500.
+    const duplicate = err && (err.code === "23505" || /duplicate key/i.test(err.message || ""));
+    if (!insertedPost && requestedId && duplicate) {
+      if (uploaded.length) {
+        try { await supabase.storage.from(STORAGE_BUCKET).remove(uploaded.map(u => u.name)); } catch (_) {}
+      }
+      const { data: existing, error: exErr } = await supabase
+        .from("posts").select("*").eq("id", requestedId).maybeSingle();
+      if (exErr) return res.status(500).json({ error: "Failed to save post." });
+      if (!existing || (existing.author_id && existing.author_id !== req.user.id) ||
+          existing.deleted_at || (existing.room_id || null) !== roomId) {
+        return res.status(409).json({ error: "Post id conflict." });
+      }
+      const exFiles = await fetchFilesByPost([existing.id]);
+      const reactions = await fetchReactionsByPost([existing.id], req.user.id);
+      const replies = await fetchReplyTargets([existing.reply_to]);
+      return res.status(200).json(await rowToPost(existing, exFiles.get(existing.id) || [], { reactions, replies }));
+    }
+
+    if (insertedPost) {
+      try {
+        await supabase.from("posts").update({ deleted_at: new Date().toISOString(), hidden_from_user: true }).eq("id", id).eq("author_id", req.user.id);
+        await moveFilesAway([id]);
+      } catch (cleanupErr) {
+        console.error("POST /api/posts cleanup failed:", cleanupErr.message);
+      }
+    }
     if (uploaded.length) {
       try { await supabase.storage.from(STORAGE_BUCKET).remove(uploaded.map(u => u.name)); } catch (_) {}
     }
     res.status(500).json({ error: "Failed to save post." });
   }
+}));
+
+// ── DELETE /api/posts/:id ─────────────────────────────────────
+// ── POST /api/posts/:id/reactions ─────────────────────────────
+const reactionLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
+app.post("/api/posts/:id/reactions", reactionLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const emoji = String((req.body && req.body.emoji) || "").trim();
+  if (!REACTION_EMOJIS.has(emoji)) return res.status(400).json({ error: "Invalid reaction." });
+
+  const { data: row, error: getErr } = await supabase
+    .from("posts").select("id, room_id, author_id").eq("id", id).is("deleted_at", null).maybeSingle();
+  if (getErr) return res.status(500).json({ error: "Failed to react." });
+  if (!row) return res.status(404).json({ error: "Post not found." });
+  if (row.room_id) {
+    const m = await membershipOf(row.room_id, req.user.id);
+    if (!m) return res.status(404).json({ error: "Post not found." });
+  }
+
+  const { data: existing } = await supabase
+    .from("post_reactions").select("post_id").eq("post_id", id).eq("user_id", req.user.id).eq("emoji", emoji).maybeSingle();
+  let reacted = false;
+  if (existing) {
+    await supabase.from("post_reactions").delete().eq("post_id", id).eq("user_id", req.user.id).eq("emoji", emoji);
+  } else {
+    const { error: insErr } = await supabase.from("post_reactions").insert({ post_id: id, user_id: req.user.id, emoji });
+    if (insErr) return res.status(500).json({ error: "Failed to react." });
+    reacted = true;
+  }
+
+  const reactions = await fetchReactionsByPost([id], req.user.id);
+  const payload = { postId: id, reactions: ((reactions.get(id) || {}).reactions || []) };
+  if (row.room_id) broadcast("room-activity", { roomId: row.room_id, kind: "reaction", postId: id });
+  else broadcast("post-reacted", payload);
+  res.json({ ...payload, myReactions: ((reactions.get(id) || {}).myReactions || []), reacted });
+}));
+
+// ── POST /api/posts/:id/edit ──────────────────────────────────
+const editLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
+app.post("/api/posts/:id/edit", editLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const text = String((req.body && req.body.text) || "").trim();
+  if (!text) return res.status(400).json({ error: "Post text is required." });
+  if (text.length > 500) return res.status(400).json({ error: "Post text must be 500 characters or fewer." });
+
+  const { data: row, error: getErr } = await supabase
+    .from("posts").select("*").eq("id", id).is("deleted_at", null).maybeSingle();
+  if (getErr) return res.status(500).json({ error: "Failed to edit post." });
+  if (!row) return res.status(404).json({ error: "Post not found." });
+  if (row.author_id !== req.user.id) return res.status(403).json({ error: "You can only edit your own posts." });
+  if (Date.now() - Number(row.timestamp) > 10 * 60 * 1000) return res.status(400).json({ error: "Edit window expired." });
+  if (row.room_id) {
+    const m = await membershipOf(row.room_id, req.user.id);
+    if (!m) return res.status(404).json({ error: "Post not found." });
+  }
+
+  const editedAt = new Date().toISOString();
+  const { error: upErr } = await supabase.from("posts").update({ text, edited_at: editedAt }).eq("id", id).eq("author_id", req.user.id);
+  if (upErr) return res.status(500).json({ error: "Failed to edit post." });
+
+  const updated = { ...row, text, edited_at: editedAt };
+  const files = await fetchFilesByPost([id]);
+  const reactions = await fetchReactionsByPost([id], req.user.id);
+  const replies = await fetchReplyTargets([row.reply_to]);
+  const post = await rowToPost(updated, files.get(id) || [], { reactions, replies });
+  if (row.room_id) broadcast("room-activity", { roomId: row.room_id, postId: id, kind: "edited" });
+  else broadcast("post-edited", { id, text, editedAt });
+  res.json(post);
 }));
 
 // ── DELETE /api/posts/:id ─────────────────────────────────────

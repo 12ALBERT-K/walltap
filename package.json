@@ -12,6 +12,7 @@
     "provision-admin": "node scripts/provision-admin.js",
     "backfill-profiles": "node scripts/backfill-profiles.js",
     "preflight": "node scripts/preflight.js",
+    "test": "node --test tests/notify.test.js tests/outbox.test.js",
     "e2e": "node scripts/e2e.js"
   },
   "dependencies": {
