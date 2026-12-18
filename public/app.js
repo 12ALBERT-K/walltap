@@ -33,6 +33,7 @@ const replyBar = document.getElementById("reply-bar");
 const replyBarText = document.getElementById("reply-bar-text");
 const replyBarCancel = document.getElementById("reply-bar-cancel");
 const outboxStatus = document.getElementById("outbox-status");
+const typingStatus = document.getElementById("typing-status");
 const authOverlay = document.getElementById("auth-overlay");
 const authSubtitle = document.getElementById("auth-subtitle");
 const authEmail   = document.getElementById("auth-email");
@@ -726,19 +727,19 @@ async function toggleReaction(postId, emoji) {
 function applyReactionUpdate(postId, reactions, myReactions) {
   const section = feed.querySelector(`[data-id="${CSS.escape(postId)}"]`);
   if (!section) return;
+  const prevMine = [];
+  if (myReactions === undefined) {
+    section.querySelectorAll(".reaction-chip.mine").forEach(ch => { if (ch.dataset.emoji) prevMine.push(ch.dataset.emoji); });
+  }
+  const mine = myReactions === undefined ? prevMine : (myReactions || []);
   const existing = section.querySelector(".reactions");
-  const postLike = { id: postId, reactions, myReactions };
+  const postLike = { id: postId, reactions, myReactions: mine };
   const next = renderReactions(postLike);
   if (existing) existing.replaceWith(next); else {
     const picker = section.querySelector(".reaction-picker");
-    if (picker && next.childNodes.length) picker.before(next);
+    if (picker) picker.insertAdjacentElement("beforebegin", next);
+    else section.querySelector(".bubble").appendChild(next);
   }
-  if (existing && !next.childNodes.length) next.remove();
-  // update mine state on chips
-  section.querySelectorAll(".reaction-chip").forEach(chip => {
-    const em = Array.from(chip.textContent || "")[0];
-    chip.classList.toggle("mine", (myReactions || []).includes(em));
-  });
 }
 
 async function startEditPost(post, section) {
@@ -831,19 +832,28 @@ function renderPendingPost(item) {
 }
 
 async function queuePost(payload) {
-  if (!window.WalltapOutbox) { showToast("Offline queue is unavailable."); return null; }
-  const item = await WalltapOutbox.enqueue({
-    ...payload,
-    id: WalltapOutbox.newId(),
-    authorId: currentUserId,
-    createdAt: Date.now(),
-  });
-  localIds.add(item.id);
-  appendPost(renderPendingPost(item));
-  await updateOutboxStatus();
-  await requestOutboxSync();
-  showToast("Saved offline - sending when you're back.");
-  return item;
+  if (!window.WalltapOutbox) {
+    showToast("Offline queue is unavailable. Your message was not sent.");
+    return null;
+  }
+  try {
+    const item = await WalltapOutbox.enqueue({
+      ...payload,
+      id: WalltapOutbox.newId(),
+      authorId: currentUserId,
+      createdAt: Date.now(),
+    });
+    localIds.add(item.id);
+    appendPost(renderPendingPost(item));
+    await updateOutboxStatus();
+    try { await requestOutboxSync(); } catch (_) {}
+    showToast("Saved offline - sending when you're back.");
+    return item;
+  } catch (err) {
+    console.error("queuePost failed:", err);
+    showToast("Could not save offline. Your message was not sent.");
+    return null;
+  }
 }
 
 function composerPayload() {
@@ -927,7 +937,7 @@ async function sendQueuedPost(item) {
 function replacePendingWithPost(post) {
   if (!post || !post.id) return;
   localIds.add(post.id);
-  removePendingPost(post.id, false);
+  removePendingPost(post.id, true);
   if ((post.roomId || null) !== (currentRoomId || null)) {
     if (post.roomId) {
       const room = roomById(post.roomId);
@@ -978,8 +988,8 @@ async function submitPost() {
 
   try {
     if (navigator.onLine === false) {
-      await queuePost(payload);
-      clearComposer();
+      const queued = await queuePost(payload);
+      if (queued) clearComposer();
       return;
     }
 
@@ -1013,13 +1023,8 @@ async function submitPost() {
   } catch (err) {
     console.error("submitPost failed:", err);
     if (err.offline || isNetworkError(err)) {
-      try {
-        await queuePost(payload);
-        clearComposer();
-      } catch (queueErr) {
-        console.error("offline queue failed:", queueErr);
-        showToast("Could not save offline - please try again.");
-      }
+      const queued = await queuePost(payload);
+      if (queued) clearComposer();
     } else {
       showToast(`Could not post: ${err.message}`);
     }
@@ -1370,11 +1375,9 @@ function clearTyping(roomId, userId) {
 function renderTypingStatus(roomId) {
   if (!typingStatus) return;
   if (roomId !== currentRoomId) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); return; }
-  const names = Object.keys((typingTimers[roomId] || {}))
-    .map(uid => (presenceState[uid] && presenceState[uid].name) || "Someone")
-    .filter((v, i, a) => a.indexOf(v) === i);
+  const names = Object.keys((typingTimers[roomId] || {})).filter((v, i, a) => a.indexOf(v) === i);
   if (!names.length) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); return; }
-  typingStatus.textContent = names.length === 1 ? `${names[0]} is typing...` : `${names.slice(0, 2).join(", ")} are typing...`;
+  typingStatus.textContent = names.length === 1 ? "Someone is typing..." : "Several people are typing...";
   typingStatus.classList.add("show");
 }
 function noteTyping(roomId, userId) {
@@ -2413,15 +2416,18 @@ function connectRealtime() {
     })
     .on("broadcast", { event: "post-reacted" }, ({ payload }) => {
       if (currentRoomId || !payload || !payload.postId) return;
-      applyReactionUpdate(payload.postId, payload.reactions || [], []);
+      applyReactionUpdate(payload.postId, payload.reactions || [], undefined);
     })
     .on("broadcast", { event: "post-edited" }, ({ payload }) => {
       if (currentRoomId || !payload || !payload.id) return;
       const section = feed.querySelector(`[data-id="${CSS.escape(payload.id)}"]`);
       if (!section) return;
-      const textEl = section.querySelector(".post-text");
-      if (textEl) { textEl.innerHTML = renderPostText(payload.text || "") + ' <span class="edited-mark">(edited)</span>'; }
-      section.dataset.editedAt = payload.editedAt || "";
+      fetchPostById(payload.id).then(post => {
+        if (!post) return;
+        const fresh = createPostElement(post);
+        section.replaceWith(fresh);
+        applyReadReceipts(currentRoomId);
+      }).catch(() => {});
     })
     .on("broadcast", { event: "room-activity" }, ({ payload }) => {
       handleRoomActivity(payload);
