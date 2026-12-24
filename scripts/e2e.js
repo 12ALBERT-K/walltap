@@ -447,6 +447,32 @@ async function main() {
       check(r.status === 404, `outsider cannot react room post -> 404 (got ${r.status})`);
       r = await fetch(`${BASE}/api/posts/${roomPost2.id}/star`, { method:"POST", headers: auth(B) });
       check(r.status === 200, `member can star room post -> 200 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/info`, { headers: auth(A) });
+      check(r.status === 200, `room post info uses room_members -> 200 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/info`, { headers: auth(B) });
+      check(r.status === 403, `room non-author info -> 403 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/edit`, {
+        method:"POST", headers: { ...auth(C), "Content-Type":"application/json" },
+        body: JSON.stringify({ text: "outsider edit" }),
+      });
+      check(r.status === 404, `outsider cannot edit room post -> 404 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/edit`, {
+        method:"POST", headers: { ...auth(B), "Content-Type":"application/json" },
+        body: JSON.stringify({ text: "non-author edit" }),
+      });
+      check(r.status === 403, `room non-author cannot edit -> 403 (got ${r.status})`);
+      // Room owner can delete another member's post for everyone; members cannot.
+      const memberFd = new FormData();
+      memberFd.append("text", "member post " + STAMP);
+      memberFd.append("room", room.room.id);
+      r = await fetch(`${BASE}/api/posts`, { method:"POST", headers: auth(B), body: memberFd });
+      const memberRoomPost = await r.json().catch(() => ({}));
+      if (memberRoomPost.id) {
+        r = await fetch(`${BASE}/api/posts/${roomPost2.id}`, { method:"DELETE", headers: auth(B) });
+        check(r.status === 403, `member cannot delete owner's room post -> 403 (got ${r.status})`);
+        r = await fetch(`${BASE}/api/posts/${memberRoomPost.id}`, { method:"DELETE", headers: auth(A) });
+        check(r.status === 204, `room owner can delete member's post -> 204 (got ${r.status})`);
+      }
     }
   }
 

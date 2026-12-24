@@ -84,7 +84,9 @@ Schema is applied to your Supabase project automatically on boot
 | `npm run backfill-profiles` | Backfill `profiles` rows for pre-trigger users |
 | `npm test` | Unit tests (notification helpers + outbox reducer) |
 | `npm run e2e` | Live API e2e against a running server + Supabase (`E2E_BASE` for a deploy) |
-| `npm run test:outbox-ui` | Playwright offline-send/erase browser tests (needs a static server on `http://localhost:4173/`) |
+| `npm run test:outbox-ui` | Playwright offline-send/erase browser tests (auto-starts a static server on port 4173) |
+| `npm run test:menu-ui` | Playwright message-menu open/keyboard/viewport browser tests (auto-starts a static server on port 4173) |
+| `npx playwright test` | All browser tests (`tests/*.spec.mjs`) |
 
 ## Deploy (Render)
 
@@ -102,7 +104,7 @@ Schema is applied to your Supabase project automatically on boot
 | `STORAGE_BUCKET` | default `uploads` |
 | `SIGNED_URL_TTL_SECONDS` | default 604800 |
 | `OUTBOX_ENABLED` | default `1`; `0` disables the offline outbox and `/api/posts/sync` |
-| `MESSAGE_MENU_ENABLED` | default `1`; `0` disables the Phase 2A message action menu and its endpoints |
+| `message_menu` | default `1`; `0` disables the Phase 2A message action menu and its endpoints (`MESSAGE_MENU_ENABLED` is accepted as an alias) |
 
 After first boot, confirm the log shows `Schema → ensured` and
 `bucket "uploads" ready (private)`, then create your admin account with
@@ -278,9 +280,10 @@ them to the browser or the admin dashboard.
 
 ## Message action menu (Phase 2A)
 
-Enabled by default behind `MESSAGE_MENU_ENABLED` (also exposed to the browser at
-`/config.js`); set `MESSAGE_MENU_ENABLED=0` to hide the menu, starred view, and
-multi-select UI and return `404` from the phase's endpoints.
+Enabled by default behind `message_menu` (also exposed to the browser at
+`/config.js`; `MESSAGE_MENU_ENABLED` is accepted as an alias); set
+`message_menu=0` to hide the menu, starred view, and multi-select UI and return
+`404` from the phase's endpoints.
 
 - **Open:** hover the chevron or right-click a bubble on desktop; long-press
   (~500 ms) on touch; or focus a bubble and press `Enter`/`Menu`. The popover

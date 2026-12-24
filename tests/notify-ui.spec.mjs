@@ -1,6 +1,10 @@
 import { test, expect } from '@playwright/test';
 
 test('settings modal saves prefs and opt-in shows only after first message', async ({ page }) => {
+  // Keep the test's fake client: the real UMD bundle would overwrite it.
+  await page.route('**/vendor/supabase.js', route => route.fulfill({
+    contentType: 'application/javascript', body: '/* mocked by notify-ui.spec.mjs */',
+  }));
   await page.route('**/config.js', route => route.fulfill({
     contentType: 'application/javascript',
     body: "window.SUPABASE_URL='https://example.supabase.co';window.SUPABASE_ANON_KEY='anon';"
