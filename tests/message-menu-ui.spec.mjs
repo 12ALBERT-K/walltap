@@ -1,0 +1,88 @@
+import { test, expect } from '@playwright/test';
+
+const BASE = 'http://localhost:4173/';
+
+function session(id = 'u1') {
+  return {
+    access_token: 'test-token',
+    refresh_token: 'test-refresh',
+    user: { id, email: 'alice@walltap.local', user_metadata: { username: 'alice', display_name: 'alice' } },
+  };
+}
+
+async function stubApp(page, { posts = [] } = {}) {
+  await page.route('**/vendor/supabase.js', route => route.fulfill({
+    contentType: 'application/javascript', body: '/* mocked by message-menu-ui.spec.mjs */',
+  }));
+  await page.route('**/config.js', route => route.fulfill({
+    contentType: 'application/javascript',
+    body: "window.SUPABASE_URL='https://example.supabase.co';window.SUPABASE_ANON_KEY='anon';window.OUTBOX_ENABLED=true;window.MESSAGE_MENU_ENABLED=true;",
+  }));
+  await page.route(/\/api\/posts(?:\?.*)?$/, async route => {
+    const req = route.request();
+    if (req.method() === 'GET') return route.fulfill({ json: posts });
+    return route.fulfill({ status: 201, json: {} });
+  });
+  await page.route('**/api/posts/*/star', route => route.fulfill({ json: { id: posts[0].id, starred: true } }));
+  await page.route('**/api/posts/*/hide', route => route.fulfill({ json: { id: posts[0].id, hidden: true } }));
+  await page.route('**/api/posts/*/info', route => route.fulfill({ json: { id: posts[0].id, authorId: 'u1', timestamp: Date.now(), editedAt: null, roomId: null, readCount: 0 } }));
+  await page.route('**/api/posts/*/reactions', route => route.fulfill({ json: { postId: posts[0].id, reactions: [{ emoji: '👍', count: 1 }], myReactions: ['👍'], reacted: true } }));
+  await page.route('**/api/rooms**', route => route.fulfill({ json: { rooms: [] } }));
+  await page.route('**/api/ice-servers', route => route.fulfill({ json: { iceServers: [] } }));
+  await page.route('**/api/push/key', route => route.fulfill({ status: 404, json: { error: 'Push not configured.' } }));
+  await page.route('**/api/notification-prefs', route => route.fulfill({ json: { prefs: { messages:true, mentions:true, calls:true, digest:true, quiet_start:null, quiet_end:null, tz:'UTC' } } }));
+  await page.route('**/api/log-event', route => route.fulfill({ json: { ok: true } }));
+  await page.route('**/api/notifications/seen', route => route.fulfill({ json: { ok: true } }));
+  await page.route('**/api/posts/sync**', route => route.fulfill({ json: { posts: [], edited: [], tombstones: [], serverTime: Date.now() } }));
+
+  await page.addInitScript((s) => {
+    window.supabase = { createClient() { return {
+      auth: { getSession: async () => ({ data: { session: s } }), onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }), refreshSession: async () => ({ data: { session: s }, error: null }), signOut: async () => ({}) },
+      realtime: { setAuth() {} },
+      channel() { const ch = { on() { return ch; }, subscribe() { return ch; }, send() {}, unsubscribe() {} }; return ch; },
+      removeChannel() {}, from() { return { insert: async()=>({error:null}), select() { return { eq: async()=>({data:[],error:null}) }; } }; },
+    }; } };
+    Object.defineProperty(Notification, 'permission', { get: () => 'default', configurable: true });
+  }, session());
+}
+
+test('message menu opens by click, supports keyboard, and closes on Escape', async ({ page }) => {
+  const now = Date.now();
+  const posts = [{ id: 'p1', text: 'hello world', authorId: 'u1', author: 'alice', roomId: null, replyTo: null, editedAt: null, timestamp: now, reactions: [], myReactions: [], files: [] }];
+  await stubApp(page, { posts });
+  await page.goto(BASE);
+  const post = page.locator('section.post[data-id="p1"]');
+  await expect(post).toBeVisible();
+  await post.hover();
+  await post.locator('.msg-chevron').click();
+  const menu = page.locator('#msg-menu');
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Reply' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Copy' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Edit' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Info' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Delete for everyone' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Delete for me' })).toBeVisible();
+  // keyboard navigation
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+});
+
+test('message menu stays in viewport near bottom and closes on outside click', async ({ page }) => {
+  const now = Date.now();
+  const posts = Array.from({ length: 12 }, (_, i) => ({ id: 'p' + i, text: 'msg ' + i, authorId: 'u1', author: 'alice', roomId: null, replyTo: null, editedAt: null, timestamp: now + i, reactions: [], myReactions: [], files: [] }));
+  await stubApp(page, { posts });
+  await page.goto(BASE);
+  const last = page.locator('section.post[data-id="p11"]');
+  await expect(last).toBeVisible();
+  await last.hover();
+  await last.locator('.msg-chevron').click();
+  const menu = page.locator('#msg-menu');
+  await expect(menu).toBeVisible();
+  const box = await menu.boundingBox();
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(box.y + box.height).toBeLessThanOrEqual((await page.viewportSize()).height + 2);
+  await page.locator('body').click({ position: { x: 5, y: 5 } });
+  await expect(menu).toBeHidden();
+});

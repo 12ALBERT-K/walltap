@@ -428,7 +428,71 @@ async function main() {
     r = await fetch(`${BASE}/api/posts/sync?since=${roomSyncSince}&room=${encodeURIComponent(require("crypto").randomUUID())}`, { headers: auth(B) });
     check(r.status === 404, "sync for a non-existent room -> 404 (same as missing)");
 
+    // Phase 2A: menu endpoints must enforce room membership (outsider => 404).
+    // Create a fresh room post for these checks.
+    const roomFd2 = new FormData();
+    roomFd2.append("text", "room menu target " + STAMP);
+    roomFd2.append("room", room.room.id);
+    r = await fetch(`${BASE}/api/posts`, { method: "POST", headers: auth(A), body: roomFd2 });
+    const roomPost2 = await r.json().catch(() => ({}));
+    check(r.status === 201 && !!roomPost2.id, `room menu target created (got ${r.status})`);
+    if (roomPost2.id) {
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/star`, { method:"POST", headers: auth(C) });
+      check(r.status === 404, `outsider cannot star room post -> 404 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/hide`, { method:"POST", headers: auth(C) });
+      check(r.status === 404, `outsider cannot hide room post -> 404 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/info`, { headers: auth(C) });
+      check(r.status === 404, `outsider cannot info room post -> 404 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/reactions`, { method:"POST", headers:{...auth(C),"Content-Type":"application/json"}, body: JSON.stringify({ emoji: "👍" }) });
+      check(r.status === 404, `outsider cannot react room post -> 404 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${roomPost2.id}/star`, { method:"POST", headers: auth(B) });
+      check(r.status === 200, `member can star room post -> 200 (got ${r.status})`);
+    }
   }
+
+  console.log("\nMessage menu (Phase 2A)");
+  // reaction replace/remove (one reaction per user per message)
+  const r1 = await fetch(`${BASE}/api/posts/${reactPost.id}/reactions`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ emoji: "👍" }) });
+  const r1j = await r1.json().catch(()=>({}));
+  check(r1.status === 200 && r1j.reacted === true && (r1j.myReactions||[]).length === 1, `first reaction added (got ${r1.status})`);
+  const r2 = await fetch(`${BASE}/api/posts/${reactPost.id}/reactions`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ emoji: "❤️" }) });
+  const r2j = await r2.json().catch(()=>({}));
+  check(r2.status === 200 && r2j.reacted === true && (r2j.myReactions||[]).length === 1 && (r2j.myReactions||[])[0] === "❤️", `different reaction replaces (got ${r2.status} mine=${JSON.stringify(r2j.myReactions)})`);
+  const r3 = await fetch(`${BASE}/api/posts/${reactPost.id}/reactions`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ emoji: "❤️" }) });
+  const r3j = await r3.json().catch(()=>({}));
+  check(r3.status === 200 && r3j.reacted === false && (r3j.myReactions||[]).length === 0, `same reaction removes (got ${r3.status})`);
+
+  // star/hide/info isolation + auth
+  const s1 = await fetch(`${BASE}/api/posts/${reactPost.id}/star`, { method:"POST", headers: auth(A) });
+  const s1j = await s1.json().catch(()=>({}));
+  check(s1.status === 200 && s1j.starred === true, `star toggles on (got ${s1.status})`);
+  const s2 = await fetch(`${BASE}/api/posts/${reactPost.id}/star`, { method:"POST", headers: auth(A) });
+  const s2j = await s2.json().catch(()=>({}));
+  check(s2.status === 200 && s2j.starred === false, `star toggles off (got ${s2.status})`);
+  const s3 = await fetch(`${BASE}/api/posts/${reactPost.id}/star`, { method:"POST", headers: auth(A) }); // star again for listing
+  const s3j = await s3.json().catch(()=>({}));
+  check(s3.status === 200 && s3j.starred === true, `star toggles back on (got ${s3.status})`);
+  const starredA = await (await fetch(`${BASE}/api/posts/starred`, { headers: auth(A) })).json().catch(()=>[]);
+  check(Array.isArray(starredA) && starredA.some(p => p.id === reactPost.id), "starred list contains own star");
+  const starredB = await (await fetch(`${BASE}/api/posts/starred`, { headers: auth(B) })).json().catch(()=>[]);
+  check(Array.isArray(starredB) && !starredB.some(p => p.id === reactPost.id), "starred list is isolated per user");
+
+  // info before hide (hidden post is not visible to owner via info by design)
+  const infoOwn = await fetch(`${BASE}/api/posts/${reactPost.id}/info`, { headers: auth(B) }); // B is author
+  check(infoOwn.status === 200, `own info returns 200 (got ${infoOwn.status})`);
+  const infoOther = await fetch(`${BASE}/api/posts/${reactPost.id}/info`, { headers: auth(A) });
+  check(infoOther.status === 403, `non-author info -> 403 (got ${infoOther.status})`);
+
+  const hide = await fetch(`${BASE}/api/posts/${reactPost.id}/hide`, { method:"POST", headers: auth(B) });
+  check(hide.status === 200, `hide-for-me returns 200 (got ${hide.status})`);
+  const feedAfterHideB = await (await fetch(`${BASE}/api/posts?limit=200`, { headers: auth(B) })).json().catch(()=>[]);
+  check(Array.isArray(feedAfterHideB) && !feedAfterHideB.some(p => p.id === reactPost.id), "hidden post disappears for that user");
+  const feedAfterHideA = await (await fetch(`${BASE}/api/posts?limit=200`, { headers: auth(A) })).json().catch(()=>[]);
+  check(Array.isArray(feedAfterHideA) && feedAfterHideA.some(p => p.id === reactPost.id), "hidden post still visible to other users");
+
+  // wrong room / non-member for menu endpoints
+  const starNoAuth = await fetch(`${BASE}/api/posts/${reactPost.id}/star`, { method:"POST" });
+  check(starNoAuth.status === 401, `star unauthenticated -> 401 (got ${starNoAuth.status})`);
 
   console.log("\nCleanup");
   const removed = await cleanup();
