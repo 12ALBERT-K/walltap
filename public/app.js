@@ -33,6 +33,9 @@ const replyBar = document.getElementById("reply-bar");
 const replyBarText = document.getElementById("reply-bar-text");
 const replyBarCancel = document.getElementById("reply-bar-cancel");
 const outboxStatus = document.getElementById("outbox-status");
+const netBanner = document.getElementById("net-banner");
+const netBannerText = document.getElementById("net-banner-text");
+const netBannerRetry = document.getElementById("net-banner-retry");
 const typingStatus = document.getElementById("typing-status");
 const authOverlay = document.getElementById("auth-overlay");
 const authSubtitle = document.getElementById("auth-subtitle");
@@ -137,6 +140,7 @@ let currentUserId = null;    // Supabase auth user id
 let accessToken = null;      // current Supabase access token
 let isLogin     = true;
 let realtime    = null;
+let realtimeWasDisconnected = false;
 let attachments = [];
 
 // Notifications state
@@ -619,10 +623,97 @@ function rebuildDecorations() {
 const PAGE_SIZE = 50;
 let hasOlderPosts = false;
 let loadingOlder  = false;
+const OUTBOX_ON = window.OUTBOX_ENABLED !== false;
+const FEED_CACHE_MAX = 50;
+let lastSyncAt = 0;
+let syncingFeed = false;
 
 function syncOlderControl() {
   if (feedMore) feedMore.hidden = !hasOlderPosts;
 }
+
+function feedCacheKey(roomId) { return currentUserId ? `walltap:feed:${currentUserId}:${roomId || "public"}` : ""; }
+function cacheFeedPage(roomId, posts) {
+  if (!currentUserId || !Array.isArray(posts)) return;
+  try { localStorage.setItem(feedCacheKey(roomId), JSON.stringify({ at: Date.now(), posts: posts.slice(0, FEED_CACHE_MAX) })); } catch (_) {}
+}
+function mergeIntoFeedCache(roomId, fresh, tombstones) {
+  const cached = cachedFeedPage(roomId);
+  if (!cached) return;
+  const byId = new Map(cached.posts.filter(p => p && p.id).map(p => [p.id, p]));
+  (tombstones || []).forEach(t => { if (t && t.id) byId.delete(t.id); });
+  (fresh || []).forEach(p => { if (p && p.id) byId.set(p.id, p); });
+  const posts = [...byId.values()]
+    .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0))
+    .slice(0, FEED_CACHE_MAX);
+  try { localStorage.setItem(feedCacheKey(roomId), JSON.stringify({ ...cached, at: Date.now(), posts })); } catch (_) {}
+}
+function removeFromFeedCache(roomId, id) {
+  mergeIntoFeedCache(roomId, [], [{ id }]);
+}
+function cachedFeedPage(roomId) {
+  const key = currentUserId ? `walltap:feed:${currentUserId}:${roomId || "public"}` : "";
+  if (!key) return null;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && Array.isArray(parsed.posts) ? parsed : null;
+  } catch (_) { return null; }
+}
+function purgeUserFeeds(userId) {
+  if (!userId) return;
+  try {
+    const prefix = `walltap:feed:${userId}:`;
+    Object.keys(localStorage).filter(k => k.startsWith(prefix)).forEach(k => localStorage.removeItem(k));
+  } catch (_) {}
+}
+function renderCachedFeed(roomId) {
+  const cached = cachedFeedPage(roomId);
+  if (!cached) return false;
+  cached.posts.forEach(post => {
+    if (post && post.id && !feed.querySelector(`[data-id="${CSS.escape(post.id)}"]`)) {
+      feed.appendChild(createPostElement(post));
+    }
+  });
+  lastSyncAt = Math.max(0, Number(cached.at) || 0, lastSyncAt);
+  rebuildDecorations();
+  syncEmptyState();
+  return true;
+}
+
+async function syncFeed() {
+  if (!OUTBOX_ON || !currentUserId || !accessToken || syncingFeed) return;
+  syncingFeed = true;
+  const roomId = currentRoomId;
+  try {
+    const since = lastSyncAt || (Date.now() - 5 * 60 * 1000);
+    const res = await apiFetch(`/api/posts/sync?since=${encodeURIComponent(since)}${roomQuery()}`);
+    if (!res.ok || roomId !== currentRoomId) return;
+    const data = await parseJsonSafe(res);
+    if (!data || !Array.isArray(data.posts) || !Array.isArray(data.tombstones)) return;
+    let applied = 0;
+    (data.tombstones || []).forEach(t => {
+      if (!t || !t.id) return;
+      const section = feed.querySelector(`[data-id="${CSS.escape(t.id)}"]`);
+      if (section) { section.remove(); applied++; }
+    });
+    const fresh = [...(data.posts || []), ...(data.edited || [])];
+    fresh.forEach(post => {
+      if (!post || !post.id) return;
+      const old = feed.querySelector(`[data-id="${CSS.escape(post.id)}"]`);
+      const el = createPostElement(post);
+      if (old) old.replaceWith(el); else appendPost(el, false);
+      applied++;
+    });
+    mergeIntoFeedCache(roomId, fresh, data.tombstones);
+    lastSyncAt = Number(data.serverTime) || Date.now();
+    if (applied) logEvent("catchup_applied", { count: applied, room_id: roomId || null });
+    rebuildDecorations();
+    syncEmptyState();
+  } catch (_) {} finally { syncingFeed = false; }
+}
+
 
 async function loadPosts() {
   const epoch = feedEpoch;
@@ -642,6 +733,7 @@ async function loadPosts() {
       feed.appendChild(createPostElement(post));
     });
 
+    cacheFeedPage(roomId, posts);
     hasOlderPosts = posts.length === PAGE_SIZE;
     syncOlderControl();
     rebuildDecorations();
@@ -772,7 +864,37 @@ function buildPostForm(payload, id) {
   return fd;
 }
 
+function draftKey() { return currentUserId ? `walltap:draft:${currentUserId}:${currentRoomId || "public"}` : ""; }
+function saveDraft() {
+  const key = draftKey();
+  if (!key) return;
+  try {
+    const v = input.value || "";
+    if (v.trim()) localStorage.setItem(key, v.slice(0, 2000));
+    else localStorage.removeItem(key);
+  } catch (_) {}
+}
+function clearDraft() {
+  const key = draftKey();
+  if (key) { try { localStorage.removeItem(key); } catch (_) {} }
+}
+function purgeUserDrafts(userId) {
+  if (!userId) return;
+  try {
+    const prefix = `walltap:draft:${userId}:`;
+    Object.keys(localStorage).filter(k => k.startsWith(prefix)).forEach(k => localStorage.removeItem(k));
+  } catch (_) {}
+}
+function restoreDraft() {
+  const key = draftKey();
+  if (!key) return;
+  try { input.value = localStorage.getItem(key) || ""; } catch (_) { input.value = ""; }
+  input.style.height = "auto";
+  updateSendBtn();
+}
+
 function clearComposer() {
+  clearDraft();
   input.value = "";
   input.style.height = "auto";
   fileLabel.classList.remove("has-file");
@@ -807,10 +929,24 @@ function renderPendingPost(item) {
     myReactions: [],
   });
   section._objectUrls = files.map(f => f.url);
-  section.classList.add("pending");
   section.dataset.pending = "1";
+  section.classList.toggle("failed", !!item.failed);
   const ticks = section.querySelector(".post-ticks");
-  if (ticks) ticks.textContent = "queued";
+  if (ticks) {
+    ticks.textContent = item.failed ? "!" : "\u23F3";
+    ticks.title = item.failed ? "Failed - tap to retry or delete" : "Queued";
+    ticks.setAttribute("aria-label", ticks.title);
+    if (item.failed) {
+      ticks.addEventListener("click", async () => {
+        try { await WalltapOutbox.update(item.id, { failed: false, nextAttemptAt: 0, lastError: "" }); } catch (_) {}
+        section.classList.remove("failed");
+        ticks.textContent = "\u23F3";
+        ticks.title = "Queued";
+        await updateOutboxStatus();
+        flushOutbox();
+      });
+    }
+  }
   const picker = section.querySelector(".reaction-picker");
   if (picker) picker.remove();
   const actions = section.querySelector(".post-actions");
@@ -818,25 +954,42 @@ function renderPendingPost(item) {
   const del = section.querySelector(".post-delete");
   if (del && window.WalltapOutbox) {
     const fresh = del.cloneNode(true);
-    fresh.title = "Cancel queued post";
-    fresh.setAttribute("aria-label", "Cancel queued post");
+    fresh.title = item.failed ? "Delete failed post" : "Cancel queued post";
+    fresh.setAttribute("aria-label", fresh.title);
     fresh.addEventListener("click", async () => {
       try { await WalltapOutbox.remove(item.id); } catch (_) {}
       removePendingPost(item.id);
       await updateOutboxStatus();
-      showToast("Queued post cancelled.");
+      showToast(item.failed ? "Failed post deleted." : "Queued post cancelled.");
     });
     del.replaceWith(fresh);
   }
   return section;
 }
 
+async function renderPendingPosts() {
+  if (!OUTBOX_ON || !window.WalltapOutbox || !currentUserId) return;
+  try {
+    const rows = await WalltapOutbox.all();
+    rows.filter(item => item
+      && item.kind !== "delete"
+      && item.authorId === currentUserId
+      && (item.roomId || null) === (currentRoomId || null))
+      .forEach(item => {
+        if (!feed.querySelector(`[data-id="${CSS.escape(item.id)}"]`)) {
+          appendPost(renderPendingPost(item), false);
+        }
+      });
+  } catch (_) {}
+}
+
 async function queuePost(payload) {
-  if (!window.WalltapOutbox) {
+  if (!OUTBOX_ON || !window.WalltapOutbox) {
     showToast("Offline queue is unavailable. Your message was not sent.");
     return null;
   }
   try {
+    try { await WalltapOutbox.prune({ userId: currentUserId }); } catch (_) {}
     const item = await WalltapOutbox.enqueue({
       ...payload,
       id: WalltapOutbox.newId(),
@@ -846,12 +999,13 @@ async function queuePost(payload) {
     localIds.add(item.id);
     appendPost(renderPendingPost(item));
     await updateOutboxStatus();
+    logEvent("message_queued", { id: item.id, room_id: item.roomId || null });
     try { await requestOutboxSync(); } catch (_) {}
     showToast("Saved offline - sending when you're back.");
     return item;
   } catch (err) {
     console.error("queuePost failed:", err);
-    showToast("Could not save offline. Your message was not sent.");
+    showToast(err && err.code === "OUTBOX_FULL" ? "Offline storage is full. Send or delete some queued messages first." : "Could not save offline. Your message was not sent.");
     return null;
   }
 }
@@ -874,10 +1028,20 @@ async function requestOutboxSync() {
 
 async function updateOutboxStatus() {
   if (!outboxStatus || !window.WalltapOutbox) return;
-  let n = 0;
-  try { n = await WalltapOutbox.count(item => !item.authorId || item.authorId === currentUserId); } catch (_) {}
-  outboxStatus.textContent = n ? `${n} message${n === 1 ? "" : "s"} queued - sending when online` : "";
-  outboxStatus.classList.toggle("show", n > 0);
+  let queued = 0;
+  try {
+    const rows = await WalltapOutbox.all();
+    const mine = rows.filter(item => currentUserId && item && item.authorId === currentUserId);
+    queued = mine.filter(item => !item.failed).length;
+  } catch (_) {}
+  outboxStatus.textContent = queued ? `${queued} message${queued === 1 ? "" : "s"} queued` : "";
+  outboxStatus.classList.toggle("show", queued > 0);
+  if (netBanner) {
+    const offline = navigator.onLine === false;
+    netBanner.classList.toggle("show", offline && queued > 0);
+    if (netBannerText) netBannerText.textContent = offline && queued > 0
+      ? `Offline - ${queued} message${queued === 1 ? "" : "s"} waiting` : "";
+  }
 }
 
 function isNetworkError(err) {
@@ -893,6 +1057,11 @@ async function postQueuedPayload(payload, id) {
 }
 
 async function sendQueuedPost(item) {
+  if (!currentUserId || currentUserId !== item.authorId) {
+    const err = new Error("Queued post belongs to a different account.");
+    err.permanent = true;
+    throw err;
+  }
   let payload = { ...item };
   let res = await postQueuedPayload(payload, item.id);
 
@@ -926,11 +1095,18 @@ async function sendQueuedPost(item) {
     err.permanent = true;
     throw err;
   }
+  if (res.status === 429) {
+    const err = new Error("Server is busy. Retrying shortly.");
+    const retryAfter = Number(res.headers.get("Retry-After"));
+    err.retryAfterMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0;
+    throw err;
+  }
   if (!res.ok) {
     const err = new Error(`Server error ${res.status}`);
     if (WalltapOutbox.isPermanentStatus(res.status)) err.permanent = true;
     throw err;
   }
+  logEvent("message_flushed", { id: item.id, room_id: item.roomId || null });
   return parseJsonSafe(res);
 }
 
@@ -953,16 +1129,69 @@ function replacePendingWithPost(post) {
   if (post.roomId && document.visibilityState === "visible") markRoomReadSoon(post.roomId);
 }
 
+async function sendQueuedDelete(item) {
+  if (!currentUserId || currentUserId !== item.authorId) {
+    const err = new Error("Queued erase belongs to a different account.");
+    err.permanent = true;
+    throw err;
+  }
+  const send = () => apiFetch(`/api/posts/${encodeURIComponent(item.postId)}`, { method: "DELETE" });
+  let res = await send();
+  if (res.status === 401 && supabase) {
+    try {
+      const { data, error } = await supabase.auth.refreshSession();
+      if (!error && data && data.session) {
+        applySession(data.session);
+        res = await send();
+      }
+    } catch (_) {}
+  }
+  if (res.status === 404) return { ok: true }; // already erased on the server
+  if (res.status === 429) {
+    const err = new Error("Server is busy. Retrying shortly.");
+    const retryAfter = Number(res.headers.get("Retry-After"));
+    err.retryAfterMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0;
+    throw err;
+  }
+  if (!res.ok) {
+    const err = new Error(`Server error ${res.status}`);
+    if (WalltapOutbox.isPermanentStatus(res.status)) err.permanent = true;
+    throw err;
+  }
+  return { ok: true };
+}
+
+async function queueDelete(postId, roomId) {
+  if (!OUTBOX_ON || !window.WalltapOutbox || !currentUserId || !postId) return false;
+  try {
+    await WalltapOutbox.enqueueDelete({
+      postId,
+      roomId: roomId || null,
+      authorId: currentUserId,
+      createdAt: Date.now(),
+    });
+    requestOutboxSync().catch(() => {});
+    return true;
+  } catch (err) {
+    console.error("queueDelete failed:", err);
+    showToast("Could not save the erase offline. Try again when online.");
+    return false;
+  }
+}
+
 async function flushOutbox() {
-  if (!window.WalltapOutbox || !currentUserId || !accessToken || outboxFlushing) return;
+  if (!OUTBOX_ON || !window.WalltapOutbox || !currentUserId || !accessToken || outboxFlushing) return;
   if (navigator.onLine === false) return;
   outboxFlushing = true;
   await updateOutboxStatus();
+  const userId = currentUserId;
+  const mine = item => userId && item && item.authorId === userId;
   try {
-    await WalltapOutbox.flush(
-      sendQueuedPost,
-      item => !item.authorId || item.authorId === currentUserId
-    );
+    await WalltapOutbox.flush(sendQueuedPost, { filter: mine });
+    await WalltapOutbox.flushDeletes(sendQueuedDelete, { filter: mine });
+    // Re-sync after replay so server-side tombstones (including erases queued
+    // here) are applied to any cached page as well.
+    syncFeed().catch(() => {});
   } catch (err) {
     console.error("outbox flush failed:", err);
   } finally {
@@ -1041,10 +1270,30 @@ async function submitPost() {
 //  deletePost(id, sectionEl)
 // ============================================================
 async function deletePost(id, sectionEl) {
+  // A queued post never reached the server: deleting it cancels the outbox item.
+  if (sectionEl && sectionEl.dataset.pending === "1") {
+    try { if (window.WalltapOutbox) await WalltapOutbox.remove(id); } catch (_) {}
+    removePendingPost(id);
+    updateOutboxStatus();
+    showToast("Queued post cancelled.");
+    return;
+  }
+
+  const eraseOffline = async () => {
+    if (!await queueDelete(id, currentRoomId)) return;
+    sectionEl.remove();
+    removeFromFeedCache(currentRoomId, id);
+    syncEmptyState();
+    showToast("Erased offline - will sync when you're back online.");
+  };
+
+  if (navigator.onLine === false) { await eraseOffline(); return; }
+
   try {
     const res = await apiFetch(`/api/posts/${id}`, { method: "DELETE" });
     if (res.status === 404) {
       sectionEl.remove();
+      removeFromFeedCache(currentRoomId, id);
       syncEmptyState();
       return;
     }
@@ -1056,10 +1305,12 @@ async function deletePost(id, sectionEl) {
     sectionEl.classList.add("erasing");
     setTimeout(() => {
       sectionEl.remove();
+      removeFromFeedCache(currentRoomId, id);
       syncEmptyState();
     }, 230);
 
   } catch (err) {
+    if (isNetworkError(err)) { await eraseOffline(); return; }
     console.error("deletePost failed:", err);
     showToast(`Could not erase that post: ${err.message}`);
   }
@@ -1405,6 +1656,10 @@ async function switchRoom(roomId) {
   if (roomId) { const r = roomById(roomId); if (r) r.unread = 0; markRoomReadSoon(roomId, true); loadRoomReadState(roomId); }
   else { publicUnread = 0; if (typingStatus) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); } }
   renderRoomsBar();
+  restoreDraft();
+  renderCachedFeed(roomId);
+  await renderPendingPosts();
+  await syncFeed();
   await loadPosts();
   if (roomId) applyReadReceipts(roomId);
 }
@@ -1638,6 +1893,7 @@ postBtn.addEventListener("click", submitPost);
 micBtn.addEventListener("click", toggleMic);
 loadOlderBtn.addEventListener("click", loadOlderPosts);
 
+
 input.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
@@ -1698,6 +1954,7 @@ input.addEventListener("input", () => {
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 130) + "px";
   updateSendBtn();
+  saveDraft();
   if (input.value.trim()) sendTyping();
 });
 
@@ -1740,14 +1997,23 @@ function displayNameOf(user) {
 }
 
 function applySession(session) {
+  const nextId = session && session.user ? session.user.id : null;
+  if (nextId !== currentUserId) {
+    feedEpoch++;
+    clearFeed();
+    lastSyncAt = 0;
+    if (nextId && window.WalltapOutbox) WalltapOutbox.prune({ userId: nextId }).catch(() => {});
+  }
   if (session && session.user) {
     accessToken   = session.access_token || null;
-    currentUserId = session.user.id;
+    currentUserId = nextId;
     currentUser   = displayNameOf(session.user);
+    if (notifyBtn) notifyBtn.style.display = "";
   } else {
     accessToken   = null;
     currentUserId = null;
     currentUser   = null;
+    if (notifyBtn) notifyBtn.style.display = "none";
   }
 }
 
@@ -1813,7 +2079,12 @@ function enterRecoveryMode() {
 function enterApp() {
   authOverlay.classList.add("hidden");
   headerUser.textContent = currentUser || "";
+  if (notifyBtn) notifyBtn.style.display = "";
   renderRoomsBar();
+  restoreDraft();
+  renderCachedFeed(currentRoomId);
+  renderPendingPosts().catch(() => {});
+  syncFeed().catch(() => {});
   loadPosts();
   loadRooms().then(() => handleDeepLinks());
   connectRealtime();
@@ -1825,6 +2096,7 @@ function enterApp() {
 }
 
 function showSignInOverlay() {
+  if (notifyBtn) notifyBtn.style.display = "none";
   authOverlay.classList.remove("hidden");
   showSignInForm();
 }
@@ -2236,7 +2508,14 @@ function friendlyAuthError(err, wasLogin) {
 }
 
 async function handleLogout() {
+  const priorUserId = currentUserId;
   try { if (supabase) await supabase.auth.signOut(); } catch (_) {}
+  if (priorUserId && window.WalltapOutbox) {
+    try { await WalltapOutbox.removeByUser(priorUserId); } catch (_) {}
+  }
+  purgeUserDrafts(priorUserId);
+  purgeUserFeeds(priorUserId);
+  lastSyncAt = 0;
   if (realtime) realtime.unsubscribe();
   if (callChannel) { try { callChannel.unsubscribe(); } catch (_) {} callChannel = null; }
   teardownCall();
@@ -2393,7 +2672,9 @@ async function handleGenerateRecoveryCodes() {
 function connectRealtime() {
   if (!supabase || !accessToken) return;
   if (realtime) realtime.unsubscribe();
-  supabase.realtime.setAuth(accessToken);
+  if (supabase.realtime && typeof supabase.realtime.setAuth === "function") {
+    supabase.realtime.setAuth(accessToken);
+  }
   realtime = supabase
     .channel("board", { config: { private: true } })
     .on("broadcast", { event: "post-created" }, ({ payload }) => {
@@ -2433,8 +2714,18 @@ function connectRealtime() {
       handleRoomActivity(payload);
     })
     .subscribe((status) => {
-      if (status === "CHANNEL_ERROR") console.error("Realtime channel error.");
-      if (status === "CLOSED") console.warn("Realtime channel closed.");
+      if (status === "SUBSCRIBED") {
+        // A dropped channel can miss broadcasts; sync once when it comes back.
+        if (realtimeWasDisconnected) {
+          realtimeWasDisconnected = false;
+          syncFeed().catch(() => {});
+        }
+        return;
+      }
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+        realtimeWasDisconnected = true;
+        console.warn("Realtime channel disconnected:", status);
+      }
     });
 }
 
@@ -3043,8 +3334,15 @@ window.addEventListener("pagehide", () => {
 // Keep our cached token/identity fresh as Supabase refreshes sessions.
 if (supabase) {
   supabase.auth.onAuthStateChange((_event, session) => {
+    const previousUserId = currentUserId;
     applySession(session);
     if (session && currentUser) headerUser.textContent = currentUser;
+    if (!session && previousUserId) {
+      if (window.WalltapOutbox) WalltapOutbox.removeByUser(previousUserId).catch(() => {});
+      purgeUserDrafts(previousUserId);
+      purgeUserFeeds(previousUserId);
+      lastSyncAt = 0;
+    }
     if (session) flushOutbox(); else updateOutboxStatus();
   });
 }
@@ -3105,16 +3403,55 @@ window.addEventListener("orientationchange", syncHeaderHeight);
 syncHeaderHeight();
 
 // ── Init ─────────────────────────────────────────────────────
-window.addEventListener("online", flushOutbox);
+window.addEventListener("online", () => {
+  renderCachedFeed(currentRoomId);
+  renderPendingPosts().catch(() => {});
+  if (realtime) { try { realtime.unsubscribe(); } catch (_) {} realtime = null; }
+  connectRealtime();
+  syncFeed().catch(() => {});
+  flushOutbox();
+});
+if (netBannerRetry) netBannerRetry.addEventListener("click", () => {
+  renderCachedFeed(currentRoomId);
+  syncFeed().catch(() => {});
+  flushOutbox();
+});
 window.addEventListener("walltap:outbox-change", updateOutboxStatus);
 window.addEventListener("walltap:outbox-sent", (e) => {
+  const item = e.detail && e.detail.item;
+  if (item && item.kind === "delete") {
+    // The erase was already hidden locally when it was queued; no toast needed.
+    flushOutbox();
+    return;
+  }
   replacePendingWithPost(e.detail && e.detail.post);
   showToast("Queued message sent.");
   flushOutbox();
 });
 window.addEventListener("walltap:outbox-failed", (e) => {
-  removePendingPost(e.detail && e.detail.item && e.detail.item.id);
-  showToast("Queued message could not be sent and was removed.");
+  const id = e.detail && e.detail.item && e.detail.item.id;
+  if (e.detail && e.detail.permanent) {
+    const section = feed.querySelector(`[data-id="${CSS.escape(id)}"][data-pending="1"]`);
+    if (section) {
+      section.classList.add("failed");
+      const ticks = section.querySelector(".post-ticks");
+      if (ticks) {
+        ticks.textContent = "!";
+        ticks.title = "Failed - tap to retry or delete";
+        ticks.onclick = async () => {
+          try { await WalltapOutbox.update(id, { failed: false, nextAttemptAt: 0, lastError: "" }); } catch (_) {}
+          section.classList.remove("failed");
+          if (ticks) ticks.textContent = "\u23F3";
+          flushOutbox();
+        };
+      }
+      showToast("Message failed - tap ! to retry or delete it.");
+    }
+  } else {
+    removePendingPost(id);
+    showToast("Queued message expired and was removed.");
+  }
+  logEvent("message_failed", { id: id || null });
   updateOutboxStatus();
 });
 if ("serviceWorker" in navigator) {
@@ -3122,7 +3459,14 @@ if ("serviceWorker" in navigator) {
     if (e.data && e.data.type === "walltap-flush-outbox") flushOutbox();
   });
 }
-setInterval(() => { if (navigator.onLine !== false) flushOutbox(); }, 60000);
+setInterval(() => { if (navigator.onLine !== false) { flushOutbox(); syncFeed(); } }, 60000);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  syncFeed().catch(() => {});
+  flushOutbox();
+});
+window.addEventListener("offline", updateOutboxStatus);
+window.addEventListener("online", updateOutboxStatus);
 updateOutboxStatus();
 
 syncAuthToggle();

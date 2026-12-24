@@ -238,6 +238,14 @@
     }
 
     /* Paging control — the feed only holds the newest page until asked for more */
+    .net-banner { width:100%; max-width:var(--col); margin:.6rem auto 0; padding:.55rem .85rem; display:none; align-items:center; justify-content:space-between; gap:.75rem; border:1px solid rgba(181,137,0,.45); background:rgba(181,137,0,.12); color:#f3d37a; border-radius:10px; font-size:.82rem; }
+    .net-banner.show { display:flex; }
+    .net-banner-retry { border:1px solid rgba(243,211,122,.45); background:transparent; color:#f3d37a; border-radius:999px; padding:.25rem .7rem; font:inherit; font-size:.76rem; cursor:pointer; }
+    .net-banner-retry:hover { background:rgba(243,211,122,.08); }
+    .post.pending .bubble { opacity:.88; }
+    .post.failed .bubble { border:1px solid rgba(220,50,47,.45); }
+    .post.failed .post-ticks { color:#ff8b87; font-weight:600; cursor:pointer; }
+    .post.pending .post-ticks { color:var(--text-sub); }
     #feed-more {
       display: flex;
       justify-content: center;
@@ -1176,6 +1184,10 @@
     paged: it loads the newest PAGE_SIZE posts and walks
     backwards in time via the "load older" control above.
   -->
+  <div id="net-banner" class="net-banner" aria-live="polite" style="display:none;">
+    <span id="net-banner-text"></span>
+    <button type="button" id="net-banner-retry" class="net-banner-retry">Retry</button>
+  </div>
   <div id="feed-more" hidden>
     <button type="button" id="load-older-btn">Load older posts</button>
   </div>

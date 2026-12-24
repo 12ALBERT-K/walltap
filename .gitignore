@@ -7,3 +7,7 @@ walltap-admin/
 
 # Local Netlify folder
 .netlify
+
+# Playwright artifacts
+test-results/
+playwright-report/

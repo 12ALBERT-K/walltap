@@ -13,7 +13,8 @@
     "backfill-profiles": "node scripts/backfill-profiles.js",
     "preflight": "node scripts/preflight.js",
     "test": "node --test tests/notify.test.js tests/outbox.test.js",
-    "e2e": "node scripts/e2e.js"
+    "e2e": "node scripts/e2e.js",
+    "test:outbox-ui": "playwright test tests/outbox-ui.spec.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.116.0",
@@ -22,5 +23,8 @@
     "multer": "^2.2.0",
     "pg": "^8.23.0",
     "web-push": "^4.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
   }
 }

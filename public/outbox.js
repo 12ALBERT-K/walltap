@@ -21,16 +21,28 @@
     });
   }
 
-  // Retry quickly at first, then back off to five minutes. Store nextAttemptAt
-  // so a reload does not immediately hammer the server with every failed post.
+  const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+  const MAX_BYTES = 20 * 1024 * 1024;
+
+  // Retry quickly at first, then back off to 30 seconds.
   function backoffDelay(attempt) {
-    return Math.min(5 * 60 * 1000, 1000 * Math.pow(2, Math.min(Math.max(attempt - 1, 0), 9)));
+    return Math.min(30 * 1000, 1000 * Math.pow(2, Math.min(Math.max(attempt - 1, 0), 10)));
   }
 
   // 401/429/5xx are worth retrying after the token refreshes or the server
   // recovers. Other 4xx responses mean the request itself will never succeed.
   function isPermanentStatus(status) {
     return status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 409 && status !== 429;
+  }
+
+  function itemBytes(item) {
+    let total = (item && item.text ? String(item.text).length : 0);
+    for (const f of ((item && item.files) || [])) total += Number(f.size || (f.blob && f.blob.size) || 0);
+    return total;
+  }
+
+  function isExpired(item, now) {
+    return (Number(now || Date.now()) - Number((item && item.createdAt) || 0)) > MAX_AGE_MS;
   }
 
   function open() {
@@ -84,6 +96,39 @@
     return (rows || []).sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
   }
 
+  async function prune(options) {
+    const userId = options && options.userId;
+    const now = Number((options && options.now) || Date.now());
+    const rows = await all();
+    let removed = 0;
+    for (const item of rows) {
+      const foreign = userId && item && item.authorId && item.authorId !== userId;
+      if (foreign || isExpired(item, now)) {
+        await remove(item.id);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  async function removeByUser(userId) {
+    if (!userId) return 0;
+    const rows = await all();
+    let removed = 0;
+    for (const item of rows) {
+      if (item && item.authorId === userId) { await remove(item.id); removed++; }
+    }
+    return removed;
+  }
+
+  async function totalBytes(userId) {
+    const rows = await all();
+    return rows.reduce((n, item) => {
+      if (userId && item && item.authorId && item.authorId !== userId) return n;
+      return n + itemBytes(item);
+    }, 0);
+  }
+
   async function get(id) {
     return run("readonly", (store) => store.get(id));
   }
@@ -105,24 +150,44 @@
     return put({ ...item, ...patch });
   }
 
-  async function enqueue(data) {
-    const item = {
+  function baseItem(data, kind) {
+    return {
       id: data.id || newId(),
-      text: String(data.text || ""),
+      kind,
       roomId: data.roomId || null,
-      replyTo: data.replyTo || null,
       authorId: data.authorId || null,
-      files: (data.files || []).map((f) => ({
-        name: f.name,
-        type: f.type || f.mimetype || "application/octet-stream",
-        size: f.size || 0,
-        blob: f.blob || f,
-      })),
       createdAt: Number(data.createdAt) || Date.now(),
       attempts: 0,
       nextAttemptAt: 0,
       lastError: "",
+      failed: false,
     };
+  }
+
+  async function enqueue(data) {
+    const item = {
+      ...baseItem(data, "post"),
+      text: String(data.text || ""),
+      replyTo: data.replyTo || null,
+      files: (data.files || []).map((f) => ({
+        name: f.name,
+        type: f.type || f.mimetype || "application/octet-stream",
+        size: f.size || (f.blob && f.blob.size) || 0,
+        blob: f.blob || f,
+      })),
+    };
+    const nextBytes = await totalBytes(item.authorId) + itemBytes(item);
+    if (nextBytes > MAX_BYTES) {
+      const err = new Error("Offline queue is full (20 MB limit). Send or clear queued messages first.");
+      err.code = "OUTBOX_FULL";
+      throw err;
+    }
+    return put(item);
+  }
+
+  // Erases are queued as their own small item so an offline delete is not lost.
+  async function enqueueDelete(data) {
+    const item = { ...baseItem(data, "delete"), postId: data.postId };
     return put(item);
   }
 
@@ -131,52 +196,79 @@
     return typeof filter === "function" ? rows.filter(filter).length : rows.length;
   }
 
-  // `send` receives one item and must resolve with the created post. Throw to
-  // keep the item for a later retry; set err.permanent to drop it.
-  async function flush(send, filter) {
-    if (global.navigator && global.navigator.onLine === false) return 0;
+  // `send` receives one item and must resolve when it succeeded. Throw to keep
+  // the item for a later retry; set err.permanent to mark it failed. A 429 can
+  // supply err.retryAfterMs, which takes precedence over the normal backoff.
+  async function runFlush(send, options, kind) {
+    const opts = typeof options === "function" ? { filter: options } : (options || {});
+    if (global.navigator && global.navigator.onLine === false) return { sent: 0, failed: 0, pending: 0 };
     const rows = await all();
-    const due = rows.filter((item) => {
-      if (typeof filter === "function" && !filter(item)) return false;
-      return Number(item.nextAttemptAt || 0) <= Date.now();
-    });
+    const now = Date.now();
     let sent = 0;
-    for (const item of due) {
+    let failed = 0;
+    let pending = 0;
+    for (const item of rows) {
+      if (!!(item && item.kind === "delete") !== (kind === "delete")) continue;
+      if (typeof opts.filter === "function" && !opts.filter(item)) continue;
+      if (isExpired(item, now)) {
+        await remove(item.id);
+        emit("walltap:outbox-failed", { item, error: "Queued message expired." });
+        failed++;
+        continue;
+      }
+      if (item && item.failed) { failed++; continue; }
+      if (Number(item.nextAttemptAt || 0) > now) { pending++; continue; }
       try {
-        const post = await send(item);
+        const result = await send(item);
         await remove(item.id);
         sent++;
-        emit("walltap:outbox-sent", { item, post });
+        emit("walltap:outbox-sent", { item, post: result, result });
       } catch (err) {
+        const attempts = Number(item.attempts || 0) + 1;
+        const retryAfterMs = Math.max(0, Number(err && err.retryAfterMs) || 0);
         if (err && err.permanent) {
-          await remove(item.id);
-          emit("walltap:outbox-failed", { item, error: err.message || String(err) });
+          await put({ ...item, attempts, failed: true, lastError: (err && err.message) || String(err), nextAttemptAt: Number.MAX_SAFE_INTEGER });
+          failed++;
+          emit("walltap:outbox-failed", { item, error: (err && err.message) || String(err), permanent: true });
           continue;
         }
-        const attempts = Number(item.attempts || 0) + 1;
         await put({
           ...item,
           attempts,
-          nextAttemptAt: Date.now() + backoffDelay(attempts),
+          nextAttemptAt: Date.now() + Math.max(backoffDelay(attempts), retryAfterMs),
           lastError: (err && err.message) || String(err),
         });
+        pending++;
       }
     }
-    return sent;
+    return { sent, failed, pending };
   }
 
+  async function flush(send, options) { return runFlush(send, options, "post"); }
+  async function flushDeletes(send, options) { return runFlush(send, options, "delete"); }
+
   const api = {
+    DB_NAME,
+    MAX_AGE_MS,
+    MAX_BYTES,
     newId,
     backoffDelay,
     isPermanentStatus,
+    itemBytes,
+    isExpired,
     all,
+    prune,
+    removeByUser,
+    totalBytes,
     get,
     put,
     update,
     remove,
     enqueue,
+    enqueueDelete,
     count,
     flush,
+    flushDeletes,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

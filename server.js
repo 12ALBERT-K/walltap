@@ -45,6 +45,9 @@ const MAX_FILES                 = Number(process.env.MAX_FILES || 5);
 // Short-lived signed URLs reduce the window where a leaked ?token= URL stays valid.
 // The client refreshes expired attachment URLs via /api/posts/refresh-files.
 const SIGNED_URL_TTL_SECONDS    = Number(process.env.SIGNED_URL_TTL_SECONDS || 60 * 60);
+const OUTBOX_ENABLED = process.env.OUTBOX_ENABLED !== "0";
+const SYNC_MAX_DAYS = 7;
+const SYNC_MAX_ITEMS = 200;
 const DB_SSL_REJECT_UNAUTHORIZED = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
 const STARTUP_RETRY_MS          = Number(process.env.STARTUP_RETRY_MS || 5000);
 const STARTUP_RETRY_MAX_MS      = Number(process.env.STARTUP_RETRY_MAX_MS || 60000);
@@ -141,6 +144,7 @@ const SCHEMA_SQL = `
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS edited_at timestamptz;
   CREATE INDEX IF NOT EXISTS posts_room_ts_idx ON posts(room_id, timestamp DESC);
   CREATE INDEX IF NOT EXISTS posts_public_ts_idx ON posts(timestamp DESC) WHERE room_id IS NULL AND deleted_at IS NULL;
+  CREATE INDEX IF NOT EXISTS posts_ts_idx ON posts(timestamp DESC);
   CREATE INDEX IF NOT EXISTS posts_reply_to_idx ON posts(reply_to) WHERE reply_to IS NOT NULL;
 
   CREATE TABLE IF NOT EXISTS post_reactions (
@@ -499,7 +503,8 @@ app.get("/config.js", (req, res) => {
   res.type("application/javascript");
   res.send(
     `window.SUPABASE_URL=${JSON.stringify(SUPABASE_URL)};` +
-    `window.SUPABASE_ANON_KEY=${JSON.stringify(SUPABASE_ANON_KEY)};`
+    `window.SUPABASE_ANON_KEY=${JSON.stringify(SUPABASE_ANON_KEY)};` +
+    `window.OUTBOX_ENABLED=${JSON.stringify(OUTBOX_ENABLED)};`
   );
 });
 
@@ -1256,6 +1261,61 @@ app.delete("/api/rooms/:id", roomLimiter, requireAuth, asyncHandler(async (req, 
 }));
 
 // Membership-checked post fetch (used by room realtime signals).
+app.get("/api/posts/sync", getLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!OUTBOX_ENABLED) return res.status(404).json({ error: "Not found." });
+  const roomId = req.query.room ? String(req.query.room) : null;
+  if (roomId && !isUuid(roomId)) return res.status(404).json({ error: "Room not found." });
+  if (roomId && !(await membershipOf(roomId, req.user.id))) {
+    return res.status(404).json({ error: "Room not found." });
+  }
+
+  const now = Date.now();
+  const sinceRaw = Number.parseInt(req.query.since, 10);
+  const minSince = now - (SYNC_MAX_DAYS * 24 * 60 * 60 * 1000);
+  const since = Math.min(now, Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.max(sinceRaw, minSince) : minSince);
+  const limit = SYNC_MAX_ITEMS;
+
+  let createdQ = supabase.from("posts").select("*").is("deleted_at", null)
+    .gte("timestamp", since).order("timestamp", { ascending: true }).limit(limit);
+  createdQ = roomId ? createdQ.eq("room_id", roomId) : createdQ.is("room_id", null);
+
+  const sinceIso = new Date(since).toISOString();
+  let editedQ = supabase.from("posts").select("*").is("deleted_at", null)
+    .not("edited_at", "is", null).gte("edited_at", sinceIso)
+    .order("edited_at", { ascending: true }).limit(limit);
+  editedQ = roomId ? editedQ.eq("room_id", roomId) : editedQ.is("room_id", null);
+
+  let deletedQ = supabase.from("posts").select("id, deleted_at, room_id").not("deleted_at", "is", null)
+    .gte("deleted_at", sinceIso).order("deleted_at", { ascending: true }).limit(limit);
+  deletedQ = roomId ? deletedQ.eq("room_id", roomId) : deletedQ.is("room_id", null);
+
+  const [createdRes, editedRes, deletedRes] = await Promise.all([createdQ, editedQ, deletedQ]);
+  if (createdRes.error) return res.status(500).json({ error: "Failed to sync posts." });
+  if (editedRes.error) return res.status(500).json({ error: "Failed to sync posts." });
+  if (deletedRes.error) return res.status(500).json({ error: "Failed to sync posts." });
+
+  let createdRows = createdRes.data || [];
+  const createdIds = new Set(createdRows.map(r => r.id));
+  const editedSeen = new Set();
+  let editedRows = (editedRes.data || []).filter(r => {
+    if (!r || createdIds.has(r.id) || editedSeen.has(r.id)) return false;
+    editedSeen.add(r.id);
+    return true;
+  });
+  let rows = [...createdRows, ...editedRows];
+  const seen = new Set();
+  let uniq = rows.filter(r => { if (!r || seen.has(r.id)) return false; seen.add(r.id); return true; });
+  const filesByPost = await fetchFilesByPost(uniq.map(r => r.id));
+  const reactionsByPost = await fetchReactionsByPost(uniq.map(r => r.id), req.user.id);
+  const replyIds = uniq.map(r => r.reply_to).filter(Boolean);
+  const replies = await fetchReplyTargets(replyIds);
+  const posts = await Promise.all(createdRows.map(r => rowToPost(r, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies })));
+  const edited = await Promise.all(editedRows.map(r => rowToPost(r, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies })));
+  const tombstones = (deletedRes.data || []).map(r => ({ id: r.id, deletedAt: r.deleted_at }));
+
+  res.json({ posts, edited, tombstones, since, serverTime: now });
+}));
+
 app.get("/api/posts/:id", getLimiter, requireAuth, asyncHandler(async (req, res) => {
   const { data: row, error: rowErr } = await supabase
     .from("posts").select("*").eq("id", req.params.id).is("deleted_at", null).maybeSingle();
@@ -1595,6 +1655,7 @@ app.post("/api/posts/:id/edit", editLimiter, requireAuth, asyncHandler(async (re
 }));
 
 // ── DELETE /api/posts/:id ─────────────────────────────────────
+
 app.delete("/api/posts/:id", requireAuth, asyncHandler(async (req, res) => {
   const { id } = req.params;
 
@@ -1639,13 +1700,32 @@ app.delete("/api/posts/:id", requireAuth, asyncHandler(async (req, res) => {
 // so the realtime.messages RLS policies (see SCHEMA_SQL) gate access.
 let boardChannel = null;
 let boardReady   = false;
+let boardChannelGen = 0;
+let boardReconnectTimer = null;
 
 function connectRealtime() {
   if (!supabase) return;
-  boardChannel = supabase.channel("board");
-  boardChannel.subscribe((status) => {
+  if (boardReconnectTimer) { clearTimeout(boardReconnectTimer); boardReconnectTimer = null; }
+  const gen = ++boardChannelGen;
+  const ch = supabase.channel("board");
+  boardChannel = ch;
+  boardReady = false;
+  ch.subscribe((status) => {
+    if (gen !== boardChannelGen) return;
     boardReady = status === "SUBSCRIBED";
-    if (!boardReady) console.warn("Realtime channel subscribed:", status);
+    if (boardReady) return;
+    if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+      console.warn("Realtime channel disconnected:", status);
+      boardReady = false;
+      // Invalidate this generation first so removeChannel's own CLOSED callback
+      // cannot schedule a second reconnect.
+      boardChannelGen++;
+      boardChannel = null;
+      try { supabase.removeChannel(ch); } catch (_) {}
+      if (!boardReconnectTimer) {
+        boardReconnectTimer = setTimeout(() => { boardReconnectTimer = null; connectRealtime(); }, 5000);
+      }
+    }
   });
 }
 
