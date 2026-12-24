@@ -243,6 +243,51 @@ async function main() {
   r = await fetch(`${BASE}/api/posts/${withFile.id}`, { method: "DELETE", headers: auth(B) });
   check(r.status === 403, `non-author cannot delete a live post -> 403 (got ${r.status})`);
 
+  console.log("\nSync (outbox catch-up)");
+  r = await fetch(`${BASE}/api/posts/sync`);
+  check(r.status === 401, `sync unauthenticated -> 401 (got ${r.status})`);
+  const syncSince = Date.now() - 60_000;
+  r = await fetch(`${BASE}/api/posts/sync?since=${syncSince}`, { headers: auth(B) });
+  const sync = await r.json().catch(() => ({}));
+  check(r.status === 200, `sync authenticated -> 200 (got ${r.status})`);
+  check(Array.isArray(sync.posts) && sync.posts.some(p => p.id === withFile.id), "sync returns new public posts");
+  check(!(sync.posts || []).some(p => p.id === post.id), "sync does not return a deleted post in posts");
+  check(Array.isArray(sync.tombstones) && sync.tombstones.some(t => t.id === post.id), "sync returns the public tombstone");
+  check((sync.tombstones || []).every(t => t.id !== withFile.id), "sync does not tombstone a live post");
+
+  // A post edited after `since` but created before it must arrive in `edited`.
+  const editFd = new FormData();
+  editFd.append("text", "sync edit target " + STAMP);
+  r = await fetch(`${BASE}/api/posts`, { method: "POST", headers: auth(A), body: editFd });
+  const editTarget = await r.json().catch(() => ({}));
+  check(r.status === 201 && !!editTarget.id, `sync edit target created (got ${r.status})`);
+  if (editTarget.id) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    r = await fetch(`${BASE}/api/posts/${editTarget.id}/edit`, {
+      method: "POST", headers: { ...auth(A), "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "sync edited text " + STAMP }),
+    });
+    check(r.status === 200, `sync target edited (got ${r.status})`);
+    r = await fetch(`${BASE}/api/posts/sync?since=${Number(editTarget.timestamp) + 1}`, { headers: auth(B) });
+    const editedSync = await r.json().catch(() => ({}));
+    check(r.status === 200 && Array.isArray(editedSync.edited) && editedSync.edited.some(p => p.id === editTarget.id),
+      "sync returns edits made after since");
+    check(!(editedSync.posts || []).some(p => p.id === editTarget.id), "edited post is not duplicated in posts");
+  }
+
+  // Capture the request bounds around the call: the server clamps against its
+  // own clock at request start, and this query can take a second to assemble.
+  const clampBefore = Date.now();
+  r = await fetch(`${BASE}/api/posts/sync?since=0`, { headers: auth(B) });
+  const clampAfter = Date.now();
+  const bounded = await r.json().catch(() => ({}));
+  const sevenDays = 7 * 24 * 60 * 60 * 1000;
+  check(r.status === 200 && Number(bounded.since) >= clampBefore - sevenDays - 1000
+    && Number(bounded.since) <= clampAfter - sevenDays + 1000,
+    `sync clamps since to seven days (got ${bounded.since})`);
+  check((bounded.posts || []).length <= 200 && (bounded.edited || []).length <= 200 && (bounded.tombstones || []).length <= 200,
+    "sync lists are capped at 200 items");
+
   console.log("\nEvents + rate limit");
   const { data: evs } = await admin.from("events").select("event_type").eq("user_id", A.id);
   check((evs || []).some(e => e.event_type === "message_sent"), "message_sent was logged");
@@ -367,6 +412,22 @@ async function main() {
     check(r.status === 200, `member can fetch room post by id -> 200 (got ${r.status})`);
     r = await fetch(`${BASE}/api/posts/${roomPost.id}`, { headers: auth(C) });
     check(r.status === 404, `outsider cannot fetch room post by id -> 404 (got ${r.status})`);
+
+    r = await fetch(`${BASE}/api/posts/${roomPost.id}`, { method: "DELETE", headers: auth(A) });
+    check(r.status === 204, `room post deleted -> 204 (got ${r.status})`);
+    const roomSyncSince = Date.now() - 60_000;
+    r = await fetch(`${BASE}/api/posts/sync?since=${roomSyncSince}&room=${encodeURIComponent(room.room.id)}`, { headers: auth(C) });
+    check(r.status === 404, `outsider cannot sync a room -> 404 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/posts/sync?since=${roomSyncSince}&room=${encodeURIComponent(room.room.id)}`, { headers: auth(B) });
+    const roomSync = await r.json().catch(() => ({}));
+    check(r.status === 200 && Array.isArray(roomSync.tombstones) && roomSync.tombstones.some(t => t.id === roomPost.id),
+      "member sync sees the room tombstone");
+    r = await fetch(`${BASE}/api/posts/sync?since=${roomSyncSince}`, { headers: auth(B) });
+    const publicSync = await r.json().catch(() => ({}));
+    check(!(publicSync.tombstones || []).some(t => t.id === roomPost.id), "room tombstone does not leak into public sync");
+    r = await fetch(`${BASE}/api/posts/sync?since=${roomSyncSince}&room=${encodeURIComponent(require("crypto").randomUUID())}`, { headers: auth(B) });
+    check(r.status === 404, "sync for a non-existent room -> 404 (same as missing)");
+
   }
 
   console.log("\nCleanup");

@@ -82,6 +82,9 @@ Schema is applied to your Supabase project automatically on boot
 | `npm run dev` | Run with nodemon |
 | `npm run provision-admin` | Create the dedicated admin account |
 | `npm run backfill-profiles` | Backfill `profiles` rows for pre-trigger users |
+| `npm test` | Unit tests (notification helpers + outbox reducer) |
+| `npm run e2e` | Live API e2e against a running server + Supabase (`E2E_BASE` for a deploy) |
+| `npm run test:outbox-ui` | Playwright offline-send/erase browser tests (needs a static server on `http://localhost:4173/`) |
 
 ## Deploy (Render)
 
@@ -98,6 +101,7 @@ Schema is applied to your Supabase project automatically on boot
 | `MAX_FILES` | default 5 |
 | `STORAGE_BUCKET` | default `uploads` |
 | `SIGNED_URL_TTL_SECONDS` | default 604800 |
+| `OUTBOX_ENABLED` | default `1`; `0` disables the offline outbox and `/api/posts/sync` |
 
 After first boot, confirm the log shows `Schema → ensured` and
 `bucket "uploads" ready (private)`, then create your admin account with
@@ -204,6 +208,7 @@ STORAGE_BUCKET=uploads
 SIGNED_URL_TTL_SECONDS=3600      # default 1h; client re-signs on demand
 STARTUP_RETRY_MS=5000            # schema/storage retry backoff
 STARTUP_RETRY_MAX_MS=60000
+OUTBOX_ENABLED=1                 # 0 disables offline outbox + /api/posts/sync
 
 # TURN relay for calls (optional; STUN-only without it)
 TURN_URLS=turn:turn.example.com:3478?transport=udp
@@ -231,12 +236,43 @@ them to the browser or the admin dashboard.
 - `public/manifest.webmanifest` plus `public/icon-192.png` and
   `public/icon-512.png` make the app installable. The manifest is served as
   `application/manifest+json`.
-- **Offline outbox:** `public/outbox.js` stores posts that are sent while offline
-  (or when the network fails) in IndexedDB. Each retry reuses the original client
-  UUID, which `POST /api/posts` treats as idempotent, so reconnects cannot
-  double-post. The queued message appears in the feed as “queued”; a background
-  sync tag and the `online` event ask the open page to flush the queue with
-  exponential backoff.
+- **Offline outbox (Phase 1, “never lose a message”):** `public/outbox.js` stores
+  posts — and queued erases — in IndexedDB. Each retry reuses the original client
+  UUID, which `POST /api/posts` treats as idempotent (a concurrent duplicate id
+  returns `200` with the existing post), so reconnects cannot double-post. A
+  queued post renders immediately with a clock icon; a failed post shows a red
+  `!` you can tap to retry or delete. Accepted posts switch to the normal check
+  icon.
+  - **Safety:** items expire after 7 days, the queue is capped at ~20 MB per
+    user (with a friendly message when full), and queued items are purged on
+    sign-out. Nothing is ever flushed with a different user's token — the
+    reducer is keyed by user id and every send re-checks the author. Drafts and
+    the last page of each feed (public + every room) are also stored per user in
+    `localStorage` and cleared on sign-out.
+  - **Catch-up:** `GET /api/posts/sync?since=<epoch_ms>&room=<id>` returns
+    `{ posts, edited, tombstones }` for the same feed the caller is allowed to
+    read. It is membership-checked (non-members get the same `404` as a missing
+    room), bounded to 7 days / 200 items per list, and leaves the shape of
+    `GET /api/posts` unchanged. On reconnect the page renders the cached feed
+    first, syncs the gap, then flushes the outbox; realtime is resubscribed and
+    triggers one more sync so broadcasts missed while disconnected are filled.
+  - **Retries:** backoff is 1s → 30s, triggered by `online`,
+    `visibilitychange`, startup, the service-worker sync tag, and a 60s poll.
+    `Retry-After` on a `429` is honored. A network failure stays queued
+    silently; a permanent `4xx` moves the item to the failed state. While offline
+    with queued items, a banner shows “Offline - N messages waiting” with a
+    Retry button.
+  - **Flag:** set `OUTBOX_ENABLED=0` to hide the outbox UI and return `404` from
+    the sync endpoint. Analytics use `logEvent`: `message_queued`,
+    `message_flushed`, `message_failed`, `catchup_applied`.
+
+  **Manual verification:** open two browsers (or a signed-out incognito window
+  on the same machine), go offline in one, send a message and erase another,
+  then reload and reconnect. You should see exactly one copy of the new message
+  with no ghost of the erased one. Sign out on a shared PC and sign back in as a
+  different user: no queued message, draft, or cached post from the prior user
+  should be visible. On mobile, send while offline, background the PWA, then
+  restore connectivity to confirm the service-worker nudge flushes the queue.
 
 ## Engagement notifications
 
