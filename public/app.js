@@ -428,12 +428,6 @@ function createPostElement(post) {
     const textEl = document.createElement("p");
     textEl.classList.add("post-text");
     textEl.innerHTML = renderPostText(post.text);
-    if (post.editedAt) {
-      const ed = document.createElement("span");
-      ed.className = "edited-mark";
-      ed.textContent = "(edited)";
-      textEl.appendChild(ed);
-    }
     bubble.appendChild(textEl);
   }
 
@@ -638,10 +632,13 @@ const PAGE_SIZE = 50;
 let hasOlderPosts = false;
 let loadingOlder  = false;
 const OUTBOX_ON = window.OUTBOX_ENABLED !== false;
-const MESSAGE_MENU_ON = window.MESSAGE_MENU_ENABLED !== false;
+const MESSAGE_MENU_ON = window.message_menu !== undefined
+  ? !/^(0|false|off|no)$/i.test(String(window.message_menu).trim())
+  : window.MESSAGE_MENU_ENABLED !== false;
 const MENU_REACTIONS = ["👍","❤️","😂","😮","😢","🔥"];
 const MENU_MORE_REACTIONS = ["👍","👎","❤️","🧡","💛","💚","💙","💜","😂","😍","😮","😢","😡","🔥","🎉","👏","🙏","💯","✨","🚀","😭","🥳","🤔","👀"];
-let menuState = { post: null, section: null, trigger: null };
+let menuState = { post: null, section: null, trigger: null, anchorRect: null };
+let suppressMenuClick = false;
 let selectMode = false;
 const selectedPostIds = new Set();
 const FEED_CACHE_MAX = 50;
@@ -743,20 +740,42 @@ function closeMsgMenu() {
   msgMenu.setAttribute("aria-hidden", "true");
   msgMenuItems.innerHTML = "";
   msgMenuReactions.innerHTML = "";
+  msgMenuReactions.classList.remove("palette");
   if (menuState.section) menuState.section.classList.remove("menu-open");
-  const focusBack = menuState.trigger || (menuState.section && menuState.section.querySelector(".bubble"));
-  menuState = { post: null, section: null, trigger: null };
+  const focusBack = (menuState.section && menuState.section.querySelector(".bubble")) || menuState.trigger;
+  menuState = { post: null, section: null, trigger: null, anchorRect: null };
   if (focusBack && typeof focusBack.focus === "function") {
     try { focusBack.focus({ preventScroll: true }); } catch (_) { focusBack.focus(); }
   }
 }
+
+// Own inline line icons (no third-party icon fonts or assets).
+const MENU_ICONS = {
+  reply: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17l-5-5 5-5"/><path d="M4 12h10a6 6 0 0 1 6 6v2"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  forward: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17l5-5-5-5"/><path d="M20 12H10a6 6 0 0 0-6 6v2"/></svg>',
+  star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.1 8.3 22 9.3 17 14.2 18.2 21.2 12 18 5.8 21.2 7 14.2 2 9.3 8.9 8.3 12 2"/></svg>',
+  select: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12l3 3 5-6"/></svg>',
+  report: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3v18"/><path d="M5 4h11l-2 4 2 4H5"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>',
+  delete: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/></svg>',
+  hide: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.9 5.2A10 10 0 0 1 12 5c5 0 9 5 9 7a12 12 0 0 1-2.2 2.7"/><path d="M6.2 6.2C4.1 7.6 3 10 3 12c0 2 4 7 9 7 1.3 0 2.6-.3 3.7-.8"/></svg>'
+};
 
 function menuItem(label, onClick, opts) {
   const b = document.createElement("button");
   b.type = "button";
   b.className = "msg-menu-item" + ((opts && opts.danger) ? " danger" : "");
   b.setAttribute("role", "menuitem");
-  b.textContent = label;
+  const icon = document.createElement("span");
+  icon.className = "msg-menu-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.innerHTML = MENU_ICONS[(opts && opts.icon) || ""] || "";
+  const text = document.createElement("span");
+  text.className = "msg-menu-label";
+  text.textContent = label;
+  b.appendChild(icon); b.appendChild(text);
   b.addEventListener("click", async () => { closeMsgMenu(); try { await onClick(); } catch (_) { showToast("Action failed."); } });
   return b;
 }
@@ -824,7 +843,7 @@ async function showPostInfo(post) {
     const data = await parseJsonSafe(res);
     const when = new Date(Number(data.timestamp || Date.now())).toLocaleString();
     const edited = data.editedAt ? new Date(data.editedAt).toLocaleString() : "no";
-    showToast(`Sent: ${when} ? Edited: ${edited} ? Reads: ${Number(data.readCount || 0)}`);
+    showToast(`Sent: ${when} · Edited: ${edited} · Reads: ${Number(data.readCount || 0)}`);
   } catch (_) { showToast(postInfoText(post)); }
 }
 
@@ -890,58 +909,77 @@ async function copySelected() {
   exitSelectMode();
 }
 
-function buildMenu(post, section) {
-  msgMenuReactions.innerHTML = "";
-  msgMenuItems.innerHTML = "";
-  MENU_REACTIONS.forEach(emoji => {
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "msg-menu-react"; b.textContent = emoji;
-    b.setAttribute("aria-label", `React with ${emoji}`);
-    b.addEventListener("click", async () => { closeMsgMenu(); await toggleReaction(post.id, emoji); });
-    msgMenuReactions.appendChild(b);
-  });
-  const more = document.createElement("button");
-  more.type = "button"; more.className = "msg-menu-react"; more.textContent = "+";
-  more.title = "More reactions";
-  more.setAttribute("aria-label", "More reactions");
-  more.addEventListener("click", () => {
-    msgMenuReactions.innerHTML = "";
-    MENU_MORE_REACTIONS.forEach(emoji => {
-      const b = document.createElement("button");
-      b.type = "button"; b.className = "msg-menu-react"; b.textContent = emoji;
-      b.setAttribute("aria-label", `React with ${emoji}`);
-      b.addEventListener("click", async () => { closeMsgMenu(); await toggleReaction(post.id, emoji); });
-      msgMenuReactions.appendChild(b);
-    });
-  });
-  msgMenuReactions.appendChild(more);
+function reactionButton(emoji, label, onClick) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "msg-menu-react";
+  b.textContent = emoji;
+  b.setAttribute("role", "menuitem");
+  b.setAttribute("aria-label", label);
+  b.addEventListener("click", onClick);
+  return b;
+}
 
-  msgMenuItems.appendChild(menuItem("Reply", async () => setReplyTo(post)));
-  msgMenuItems.appendChild(menuItem("Copy", async () => copyPostText(post)));
-  msgMenuItems.appendChild(menuItem("Forward", async () => copyPostText(post)));
-  // Pin: hidden when user cannot pin (no pin feature). Intentionally omitted.
-  msgMenuItems.appendChild(menuItem("Star", async () => starPost(post)));
+function renderQuickReactions(post) {
+  msgMenuReactions.classList.remove("palette");
+  msgMenuReactions.innerHTML = "";
+  MENU_REACTIONS.forEach(emoji => {
+    msgMenuReactions.appendChild(reactionButton(emoji, `React with ${emoji}`, async () => {
+      closeMsgMenu(); await toggleReaction(post.id, emoji);
+    }));
+  });
+  msgMenuReactions.appendChild(reactionButton("+", "More reactions", () => {
+    renderReactionPalette(post);
+    if (menuState.anchorRect) positionMenu(menuState.anchorRect);
+  }));
+}
+
+function renderReactionPalette(post) {
+  msgMenuReactions.classList.add("palette");
+  msgMenuReactions.innerHTML = "";
+  msgMenuReactions.appendChild(reactionButton("←", "Back to quick reactions", () => {
+    renderQuickReactions(post);
+    if (menuState.anchorRect) positionMenu(menuState.anchorRect);
+  }));
+  MENU_MORE_REACTIONS.slice(0, 24).forEach(emoji => {
+    msgMenuReactions.appendChild(reactionButton(emoji, `React with ${emoji}`, async () => {
+      closeMsgMenu(); await toggleReaction(post.id, emoji);
+    }));
+  });
+}
+
+function buildMenu(post, section) {
+  renderQuickReactions(post);
+  msgMenuItems.innerHTML = "";
+  msgMenuItems.appendChild(menuItem("Reply", async () => setReplyTo(post), { icon: "reply" }));
+  msgMenuItems.appendChild(menuItem("Copy", async () => copyPostText(post), { icon: "copy" }));
+  msgMenuItems.appendChild(menuItem("Forward", async () => {
+    await copyPostText(post);
+    showToast("Forward: paste into another chat.");
+  }, { icon: "forward" }));
+  // Pin: hidden when user cannot pin (no pin feature exists). Intentionally omitted.
+  msgMenuItems.appendChild(menuItem("Star", async () => starPost(post), { icon: "star" }));
   msgMenuItems.appendChild(menuDivider());
-  msgMenuItems.appendChild(menuItem("Select", async () => enterSelectMode(post)));
+  msgMenuItems.appendChild(menuItem("Select", async () => enterSelectMode(post), { icon: "select" }));
   msgMenuItems.appendChild(menuDivider());
   if (postIsOwn(post)) {
-    if (canEditPost(post)) msgMenuItems.appendChild(menuItem("Edit", async () => startEditPost(post, section)));
-    msgMenuItems.appendChild(menuItem("Info", async () => showPostInfo(post)));
+    if (canEditPost(post)) msgMenuItems.appendChild(menuItem("Edit", async () => startEditPost(post, section), { icon: "edit" }));
+    msgMenuItems.appendChild(menuItem("Info", async () => showPostInfo(post), { icon: "info" }));
   } else {
-    msgMenuItems.appendChild(menuItem("Report", async () => reportPost(post)));
+    msgMenuItems.appendChild(menuItem("Report", async () => reportPost(post), { icon: "report" }));
   }
   const canDeleteEveryone = canDeleteForEveryone(post);
   if (canDeleteEveryone || MESSAGE_MENU_ON) {
     msgMenuItems.appendChild(menuDivider());
-    if (canDeleteEveryone) msgMenuItems.appendChild(menuItem("Delete for everyone", async () => deletePost(post.id, section), { danger: true }));
-    msgMenuItems.appendChild(menuItem("Delete for me", async () => hidePostForMe(post, section), { danger: true }));
+    if (canDeleteEveryone) msgMenuItems.appendChild(menuItem("Delete for everyone", async () => deletePost(post.id, section), { danger: true, icon: "delete" }));
+    msgMenuItems.appendChild(menuItem("Delete for me", async () => hidePostForMe(post, section), { danger: true, icon: "hide" }));
   }
 }
 
 function positionMenu(anchorRect) {
   msgMenu.style.display = "block";
   msgMenu.style.visibility = "hidden";
-  const mw = msgMenu.offsetWidth || 280;
+  const mw = msgMenu.offsetWidth || 340;
   const mh = msgMenu.offsetHeight || 300;
   let left = anchorRect.right - mw;
   let top = anchorRect.bottom + 8;
@@ -958,10 +996,11 @@ function positionMenu(anchorRect) {
 function openMsgMenu(post, section, trigger, anchorRect) {
   if (!MESSAGE_MENU_ON || !msgMenu || !post || !section) return;
   closeMsgMenu();
-  menuState = { post, section, trigger: trigger || null };
+  const rect = anchorRect || (trigger || section.querySelector(".bubble") || section).getBoundingClientRect();
+  menuState = { post, section, trigger: trigger || null, anchorRect: rect };
   section.classList.add("menu-open");
   buildMenu(post, section);
-  positionMenu(anchorRect || (trigger || section.querySelector(".bubble") || section).getBoundingClientRect());
+  positionMenu(rect);
   const first = msgMenu.querySelector(".msg-menu-react, .msg-menu-item");
   if (first) try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); }
 }
@@ -994,7 +1033,7 @@ function wireMessageMenu(section, post) {
     const sel = window.getSelection && window.getSelection();
     if (sel && sel.toString().trim()) return;
     e.preventDefault();
-    openMsgMenu(post, section, bubble, { top: e.clientY, bottom: e.clientY, left: e.clientX, right: e.clientX, width: 0, height: 0, right: e.clientX });
+    openMsgMenu(post, section, bubble, { top: e.clientY, bottom: e.clientY, left: e.clientX, right: e.clientX, width: 0, height: 0 });
   });
 
   let pressTimer = null;
@@ -1007,6 +1046,9 @@ function wireMessageMenu(section, post) {
     pressTimer = setTimeout(() => {
       pressTimer = null;
       try { if (navigator.vibrate) navigator.vibrate(10); } catch (_) {}
+      // Suppress the synthetic click a touch browser fires after a long press.
+      suppressMenuClick = true;
+      setTimeout(() => { suppressMenuClick = false; }, 600);
       openMsgMenu(post, section, bubble, bubble.getBoundingClientRect());
     }, 500);
   }, { passive: true });
@@ -1044,11 +1086,12 @@ function wireMessageMenu(section, post) {
 }
 
 document.addEventListener("click", (e) => {
+  if (suppressMenuClick) { suppressMenuClick = false; e.preventDefault(); e.stopPropagation(); return; }
   if (!msgMenu || msgMenu.style.display === "none") return;
   if (msgMenu.contains(e.target)) return;
   if (e.target && e.target.closest && e.target.closest(".msg-chevron")) return;
   closeMsgMenu();
-});
+}, true);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (msgMenu && msgMenu.style.display !== "none") { e.preventDefault(); closeMsgMenu(); return; }
@@ -1058,10 +1101,16 @@ document.addEventListener("keydown", (e) => {
   const items = [...msgMenu.querySelectorAll(".msg-menu-react, .msg-menu-item")];
   if (!items.length) return;
   const idx = items.indexOf(document.activeElement);
-  if (e.key === "ArrowDown") { e.preventDefault(); (items[(idx + 1) % items.length] || items[0]).focus(); }
-  if (e.key === "ArrowUp") { e.preventDefault(); (items[(idx - 1 + items.length) % items.length] || items[0]).focus(); }
+  if (e.key === "ArrowDown" || e.key === "ArrowRight") { e.preventDefault(); (items[(idx + 1) % items.length] || items[0]).focus(); }
+  else if (e.key === "ArrowUp" || e.key === "ArrowLeft") { e.preventDefault(); (items[(idx - 1 + items.length) % items.length] || items[0]).focus(); }
+  else if (e.key === "Home") { e.preventDefault(); items[0].focus(); }
+  else if (e.key === "End") { e.preventDefault(); items[items.length - 1].focus(); }
 });
-window.addEventListener("scroll", () => { if (msgMenu && msgMenu.style.display !== "none") closeMsgMenu(); }, true);
+window.addEventListener("scroll", (e) => {
+  if (!msgMenu || msgMenu.style.display === "none") return;
+  if (msgMenu.contains(e.target)) return; // scrolling the reaction palette keeps it open
+  closeMsgMenu();
+}, true);
 window.addEventListener("resize", () => { if (msgMenu && msgMenu.style.display !== "none") closeMsgMenu(); });
 
 if (msgSelectCancel) msgSelectCancel.addEventListener("click", exitSelectMode);
@@ -1200,7 +1249,7 @@ if (replyBarCancel) replyBarCancel.addEventListener("click", () => setReplyTo(nu
 
 async function toggleReaction(postId, emoji) {
   try {
-    const res = await apiFetch(`/api/posts/${postId}/reactions`, {
+    const res = await apiFetch(`/api/posts/${encodeURIComponent(postId)}/reactions`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ emoji }),
     });
     if (!res.ok) return;

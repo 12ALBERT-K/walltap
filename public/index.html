@@ -1131,17 +1131,21 @@
 
     /* Phase 2A message action menu */
     .post .bubble { position: relative; }
-    .msg-chevron { position:absolute; top:4px; right:4px; width:28px; height:28px; border:none; background:rgba(0,0,0,.18); color:var(--text-sub); border-radius:8px; cursor:pointer; display:none; align-items:center; justify-content:center; font-size:14px; line-height:1; padding:0; }
+    .msg-chevron { position:absolute; top:2px; right:2px; width:44px; height:44px; border:none; background:rgba(0,0,0,.18); color:var(--text-sub); border-radius:12px; cursor:pointer; display:none; align-items:center; justify-content:center; font-size:16px; line-height:1; padding:0; }
     .post:hover .msg-chevron, .post:focus-within .msg-chevron, .post.menu-open .msg-chevron { display:flex; }
     @media (hover: none) { .msg-chevron { display:none !important; } }
-    .msg-menu { position:fixed; z-index:1200; width:min(280px, calc(100vw - 16px)); background:var(--base02); border:1px solid var(--border); border-radius:14px; box-shadow:0 10px 30px rgba(0,0,0,.35); padding:8px; }
-    .msg-menu-reactions { display:flex; gap:4px; padding:4px 4px 8px; border-bottom:1px solid var(--border); margin-bottom:6px; flex-wrap:wrap; }
-    .msg-menu-react { width:36px; height:36px; border:none; background:transparent; border-radius:10px; cursor:pointer; font-size:20px; display:flex; align-items:center; justify-content:center; }
+    .msg-menu { position:fixed; z-index:1200; width:min(340px, calc(100vw - 16px)); display:flex; flex-direction:column; gap:8px; background:transparent; border:none; box-shadow:none; padding:0; transition:opacity .12s ease, transform .12s ease; }
+    .msg-menu-reactions { display:flex; gap:2px; padding:4px; border-radius:999px; background:var(--base02); border:1px solid var(--border); box-shadow:0 8px 24px rgba(0,0,0,.3); flex-wrap:nowrap; justify-content:space-between; }
+    .msg-menu-reactions.palette { flex-wrap:wrap; border-radius:18px; justify-content:flex-start; max-height:220px; overflow:auto; }
+    .msg-menu-react { width:44px; height:44px; flex:0 0 44px; border:none; background:transparent; border-radius:12px; cursor:pointer; font-size:20px; display:flex; align-items:center; justify-content:center; padding:0; }
     .msg-menu-react:hover,.msg-menu-react:focus { background:var(--base03); outline:none; }
-    .msg-menu-items { display:flex; flex-direction:column; gap:2px; }
+    .msg-menu-items { display:flex; flex-direction:column; gap:2px; background:var(--base02); border:1px solid var(--border); border-radius:14px; box-shadow:0 10px 30px rgba(0,0,0,.35); padding:8px; }
     .msg-menu-item { min-height:44px; width:100%; border:none; background:transparent; color:var(--text-main); border-radius:10px; padding:10px 12px; text-align:left; font:inherit; font-size:.92rem; cursor:pointer; display:flex; align-items:center; gap:10px; }
     .msg-menu-item:hover,.msg-menu-item:focus { background:var(--base03); outline:none; }
     .msg-menu-item.danger { color:#ff8b87; }
+    .msg-menu-icon { width:18px; height:18px; flex:0 0 18px; display:inline-flex; align-items:center; justify-content:center; color:var(--text-sub); }
+    .msg-menu-item.danger .msg-menu-icon { color:inherit; }
+    .msg-menu-label { flex:1; }
     .msg-menu-divider { height:1px; background:var(--border); margin:4px 2px; }
     .post.menu-open .bubble { outline:2px solid rgba(42,161,152,.45); outline-offset:1px; }
     .post.select-mode { padding-left:34px; position:relative; }
@@ -1149,7 +1153,7 @@
     .selecting .post-select { display:block; }
     .msg-select-bar { position:sticky; top:var(--header-h); z-index:50; width:100%; max-width:var(--col); margin:8px auto 0; padding:8px 10px; background:var(--base02); border:1px solid var(--border); border-radius:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; }
     .msg-select-actions { display:flex; gap:6px; flex-wrap:wrap; }
-    .msg-select-actions button { min-height:36px; border:1px solid var(--border); background:transparent; color:var(--text-main); border-radius:8px; padding:6px 10px; font:inherit; cursor:pointer; }
+    .msg-select-actions button { min-height:44px; border:1px solid var(--border); background:transparent; color:var(--text-main); border-radius:8px; padding:6px 10px; font:inherit; cursor:pointer; }
     .msg-select-actions button:disabled { opacity:.45; cursor:not-allowed; }
     @media (prefers-reduced-motion: reduce) { .msg-menu, .msg-chevron, .post .bubble { transition:none !important; } }
   </style>

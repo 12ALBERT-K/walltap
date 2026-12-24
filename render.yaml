@@ -25,6 +25,11 @@ services:
         value: 5
       - key: SIGNED_URL_TTL_SECONDS
         value: 3600
+      # Feature flags (set to 0 to disable).
+      - key: OUTBOX_ENABLED
+        value: "1"
+      - key: message_menu
+        value: "1"
       # Optional TURN relay for calls. Set these in the Render dashboard
       # (sync:false keeps secrets out of git).
       - key: TURN_URLS

@@ -45,8 +45,17 @@ const MAX_FILES                 = Number(process.env.MAX_FILES || 5);
 // Short-lived signed URLs reduce the window where a leaked ?token= URL stays valid.
 // The client refreshes expired attachment URLs via /api/posts/refresh-files.
 const SIGNED_URL_TTL_SECONDS    = Number(process.env.SIGNED_URL_TTL_SECONDS || 60 * 60);
-const OUTBOX_ENABLED = process.env.OUTBOX_ENABLED !== "0";
-const MESSAGE_MENU_ENABLED = process.env.MESSAGE_MENU_ENABLED !== "0";
+// Feature flags. Accept the short flag names first, with the older *_ENABLED
+// spellings as aliases so existing deployments keep working unchanged.
+function flagEnabled(...names) {
+  for (const name of names) {
+    const value = process.env[name];
+    if (value !== undefined) return !/^(0|false|off|no)$/i.test(String(value).trim());
+  }
+  return true;
+}
+const OUTBOX_ENABLED = flagEnabled("OUTBOX_ENABLED", "outbox");
+const MESSAGE_MENU_ENABLED = flagEnabled("message_menu", "MESSAGE_MENU_ENABLED");
 const SYNC_MAX_DAYS = 7;
 const SYNC_MAX_ITEMS = 200;
 const DB_SSL_REJECT_UNAUTHORIZED = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
@@ -543,6 +552,7 @@ app.get("/config.js", (req, res) => {
     `window.SUPABASE_URL=${JSON.stringify(SUPABASE_URL)};` +
     `window.SUPABASE_ANON_KEY=${JSON.stringify(SUPABASE_ANON_KEY)};` +
     `window.OUTBOX_ENABLED=${JSON.stringify(OUTBOX_ENABLED)};` +
+    `window.message_menu=${JSON.stringify(MESSAGE_MENU_ENABLED)};` +
     `window.MESSAGE_MENU_ENABLED=${JSON.stringify(MESSAGE_MENU_ENABLED)};`
   );
 });
@@ -1697,13 +1707,16 @@ app.post("/api/posts/:id/reactions", reactionLimiter, requireAuth, asyncHandler(
     const m = await membershipOf(row.room_id, req.user.id);
     if (!m) return res.status(404).json({ error: "Post not found." });
   }
+  const { data: hidden } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).eq("post_id", id).maybeSingle();
+  if (hidden) return res.status(404).json({ error: "Post not found." });
 
   // One reaction per user per message: same emoji toggles off; different replaces.
   const { data: existing } = await supabase
     .from("post_reactions").select("emoji").eq("post_id", id).eq("user_id", req.user.id).maybeSingle();
   let reacted = false;
   if (existing && existing.emoji === emoji) {
-    await supabase.from("post_reactions").delete().eq("post_id", id).eq("user_id", req.user.id);
+    const { error: delErr } = await supabase.from("post_reactions").delete().eq("post_id", id).eq("user_id", req.user.id);
+    if (delErr) return res.status(500).json({ error: "Failed to react." });
   } else {
     const { error: upErr } = await supabase
       .from("post_reactions")
@@ -1731,12 +1744,14 @@ app.post("/api/posts/:id/edit", editLimiter, requireAuth, asyncHandler(async (re
     .from("posts").select("*").eq("id", id).is("deleted_at", null).maybeSingle();
   if (getErr) return res.status(500).json({ error: "Failed to edit post." });
   if (!row) return res.status(404).json({ error: "Post not found." });
+  // Check membership before ownership so a non-member never learns a post exists.
+  if (row.room_id && !(await membershipOf(row.room_id, req.user.id))) {
+    return res.status(404).json({ error: "Post not found." });
+  }
+  const { data: hidden } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).eq("post_id", id).maybeSingle();
+  if (hidden) return res.status(404).json({ error: "Post not found." });
   if (row.author_id !== req.user.id) return res.status(403).json({ error: "You can only edit your own posts." });
   if (Date.now() - Number(row.timestamp) > 10 * 60 * 1000) return res.status(400).json({ error: "Edit window expired." });
-  if (row.room_id) {
-    const m = await membershipOf(row.room_id, req.user.id);
-    if (!m) return res.status(404).json({ error: "Post not found." });
-  }
 
   const editedAt = new Date().toISOString();
   const { error: upErr } = await supabase.from("posts").update({ text, edited_at: editedAt }).eq("id", id).eq("author_id", req.user.id);
@@ -1782,7 +1797,8 @@ app.post("/api/posts/:id/star", starLimiter, requireAuth, asyncHandler(async (re
   const { data: existing } = await supabase.from("post_stars").select("post_id").eq("user_id", req.user.id).eq("post_id", id).maybeSingle();
   let starred = false;
   if (existing) {
-    await supabase.from("post_stars").delete().eq("user_id", req.user.id).eq("post_id", id);
+    const { error: delErr } = await supabase.from("post_stars").delete().eq("user_id", req.user.id).eq("post_id", id);
+    if (delErr) return res.status(500).json({ error: "Failed to star post." });
   } else {
     const { error: insErr } = await supabase.from("post_stars").insert({ user_id: req.user.id, post_id: id });
     if (insErr) return res.status(500).json({ error: "Failed to star post." });
@@ -1813,8 +1829,9 @@ app.get("/api/posts/:id/info", getLimiter, requireAuth, asyncHandler(async (req,
   const row = found.row;
   // Info is for own messages (per spec). Still do not leak room existence.
   if (row.author_id !== req.user.id) return res.status(403).json({ error: "Forbidden." });
+  const sentAt = new Date(Number(row.timestamp)).toISOString();
   const { data: reads } = row.room_id
-    ? await supabase.from("room_reads").select("user_id, last_read_at").eq("room_id", row.room_id).gte("last_read_at", row.timestamp)
+    ? await supabase.from("room_members").select("user_id, last_read_at").eq("room_id", row.room_id).gte("last_read_at", sentAt)
     : { data: [] };
   res.json({ id: row.id, authorId: row.author_id, timestamp: row.timestamp, editedAt: row.edited_at || null, roomId: row.room_id || null, readCount: (reads || []).filter(r => r.user_id !== row.author_id).length });
 }));
