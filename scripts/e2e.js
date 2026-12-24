@@ -276,15 +276,14 @@ async function main() {
   }
 
   // Capture the request bounds around the call: the server clamps against its
-  // own clock at request start, and this query can take a second to assemble.
-  const clampBefore = Date.now();
+  // Compare against the server's own reported time so clock skew between the
+  // test machine and a remote deploy cannot cause a false failure.
   r = await fetch(`${BASE}/api/posts/sync?since=0`, { headers: auth(B) });
-  const clampAfter = Date.now();
   const bounded = await r.json().catch(() => ({}));
   const sevenDays = 7 * 24 * 60 * 60 * 1000;
-  check(r.status === 200 && Number(bounded.since) >= clampBefore - sevenDays - 1000
-    && Number(bounded.since) <= clampAfter - sevenDays + 1000,
-    `sync clamps since to seven days (got ${bounded.since})`);
+  check(r.status === 200 && Number(bounded.serverTime) > 0
+    && Math.abs(Number(bounded.since) - (Number(bounded.serverTime) - sevenDays)) <= 2000,
+    `sync clamps since to seven days (got ${bounded.since}, serverTime ${bounded.serverTime})`);
   check((bounded.posts || []).length <= 200 && (bounded.edited || []).length <= 200 && (bounded.tombstones || []).length <= 200,
     "sync lists are capped at 200 items");
 
