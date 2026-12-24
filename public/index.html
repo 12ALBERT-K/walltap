@@ -1128,6 +1128,30 @@
       .board-header p { display: none; }
       #feed { padding-left: 0.6rem; padding-right: 0.6rem; }
     }
+
+    /* Phase 2A message action menu */
+    .post .bubble { position: relative; }
+    .msg-chevron { position:absolute; top:4px; right:4px; width:28px; height:28px; border:none; background:rgba(0,0,0,.18); color:var(--text-sub); border-radius:8px; cursor:pointer; display:none; align-items:center; justify-content:center; font-size:14px; line-height:1; padding:0; }
+    .post:hover .msg-chevron, .post:focus-within .msg-chevron, .post.menu-open .msg-chevron { display:flex; }
+    @media (hover: none) { .msg-chevron { display:none !important; } }
+    .msg-menu { position:fixed; z-index:1200; width:min(280px, calc(100vw - 16px)); background:var(--base02); border:1px solid var(--border); border-radius:14px; box-shadow:0 10px 30px rgba(0,0,0,.35); padding:8px; }
+    .msg-menu-reactions { display:flex; gap:4px; padding:4px 4px 8px; border-bottom:1px solid var(--border); margin-bottom:6px; flex-wrap:wrap; }
+    .msg-menu-react { width:36px; height:36px; border:none; background:transparent; border-radius:10px; cursor:pointer; font-size:20px; display:flex; align-items:center; justify-content:center; }
+    .msg-menu-react:hover,.msg-menu-react:focus { background:var(--base03); outline:none; }
+    .msg-menu-items { display:flex; flex-direction:column; gap:2px; }
+    .msg-menu-item { min-height:44px; width:100%; border:none; background:transparent; color:var(--text-main); border-radius:10px; padding:10px 12px; text-align:left; font:inherit; font-size:.92rem; cursor:pointer; display:flex; align-items:center; gap:10px; }
+    .msg-menu-item:hover,.msg-menu-item:focus { background:var(--base03); outline:none; }
+    .msg-menu-item.danger { color:#ff8b87; }
+    .msg-menu-divider { height:1px; background:var(--border); margin:4px 2px; }
+    .post.menu-open .bubble { outline:2px solid rgba(42,161,152,.45); outline-offset:1px; }
+    .post.select-mode { padding-left:34px; position:relative; }
+    .post-select { position:absolute; left:6px; top:18px; width:20px; height:20px; display:none; }
+    .selecting .post-select { display:block; }
+    .msg-select-bar { position:sticky; top:var(--header-h); z-index:50; width:100%; max-width:var(--col); margin:8px auto 0; padding:8px 10px; background:var(--base02); border:1px solid var(--border); border-radius:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; }
+    .msg-select-actions { display:flex; gap:6px; flex-wrap:wrap; }
+    .msg-select-actions button { min-height:36px; border:1px solid var(--border); background:transparent; color:var(--text-main); border-radius:8px; padding:6px 10px; font:inherit; cursor:pointer; }
+    .msg-select-actions button:disabled { opacity:.45; cursor:not-allowed; }
+    @media (prefers-reduced-motion: reduce) { .msg-menu, .msg-chevron, .post .bubble { transition:none !important; } }
   </style>
 </head>
 <body>
@@ -1142,6 +1166,7 @@
       <p><span class="online-dot"></span><span id="board-subtitle">online - public board</span></p>
       <p id="typing-status" class="typing-status" aria-live="polite"></p>
     </div>
+    <button id="starred-btn" class="logout-btn" title="Starred messages" aria-label="Starred messages" style="display:none;">★</button>
     <button id="notify-btn" class="logout-btn" title="Notifications" aria-label="Notifications" style="display:none; position:relative;">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 7h18s-3 0-3-7"/>
@@ -1407,6 +1432,16 @@
 </div>
 
 <!-- Notification settings modal -->
+<div id="starred-overlay" class="notify-modal" style="display:none;" aria-hidden="true">
+  <div class="notify-modal-card" role="dialog" aria-modal="true" aria-labelledby="starred-title">
+    <div class="notify-modal-head">
+      <h2 id="starred-title">Starred messages</h2>
+      <button id="starred-close" class="notify-close" type="button" aria-label="Close">&times;</button>
+    </div>
+    <div id="starred-list" style="display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto;"></div>
+  </div>
+</div>
+
 <div id="notify-modal" class="notify-modal" style="display:none;" aria-hidden="true">
   <div class="notify-modal-card" role="dialog" aria-modal="true" aria-labelledby="notify-modal-title">
     <div class="notify-modal-head">
@@ -1468,6 +1503,19 @@
   </div>
 </div>
 <!-- Toast notification for errors -->
+<div id="msg-menu" class="msg-menu" role="menu" aria-hidden="true" style="display:none;">
+  <div id="msg-menu-reactions" class="msg-menu-reactions" aria-label="Quick reactions"></div>
+  <div id="msg-menu-items" class="msg-menu-items"></div>
+</div>
+<div id="msg-select-bar" class="msg-select-bar" style="display:none;" aria-hidden="true">
+  <span id="msg-select-count">0 selected</span>
+  <div class="msg-select-actions">
+    <button type="button" id="msg-select-star">Star</button>
+    <button type="button" id="msg-select-copy">Copy</button>
+    <button type="button" id="msg-select-delete">Delete</button>
+    <button type="button" id="msg-select-cancel">Cancel</button>
+  </div>
+</div>
 <div id="toast"></div>
 
 <!-- Runtime config (Supabase URL + anon key) and Supabase client -->

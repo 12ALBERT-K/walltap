@@ -33,6 +33,19 @@ const replyBar = document.getElementById("reply-bar");
 const replyBarText = document.getElementById("reply-bar-text");
 const replyBarCancel = document.getElementById("reply-bar-cancel");
 const outboxStatus = document.getElementById("outbox-status");
+const msgMenu = document.getElementById("msg-menu");
+const msgMenuReactions = document.getElementById("msg-menu-reactions");
+const msgMenuItems = document.getElementById("msg-menu-items");
+const msgSelectBar = document.getElementById("msg-select-bar");
+const msgSelectCount = document.getElementById("msg-select-count");
+const msgSelectStar = document.getElementById("msg-select-star");
+const msgSelectCopy = document.getElementById("msg-select-copy");
+const msgSelectDelete = document.getElementById("msg-select-delete");
+const msgSelectCancel = document.getElementById("msg-select-cancel");
+const starredBtn = document.getElementById("starred-btn");
+const starredOverlay = document.getElementById("starred-overlay");
+const starredClose = document.getElementById("starred-close");
+const starredList = document.getElementById("starred-list");
 const netBanner = document.getElementById("net-banner");
 const netBannerText = document.getElementById("net-banner-text");
 const netBannerRetry = document.getElementById("net-banner-retry");
@@ -525,6 +538,7 @@ function createPostElement(post) {
   }
   bubble.appendChild(meta);
   section.appendChild(bubble);
+  wireMessageMenu(section, post);
   return section;
 }
 
@@ -624,6 +638,12 @@ const PAGE_SIZE = 50;
 let hasOlderPosts = false;
 let loadingOlder  = false;
 const OUTBOX_ON = window.OUTBOX_ENABLED !== false;
+const MESSAGE_MENU_ON = window.MESSAGE_MENU_ENABLED !== false;
+const MENU_REACTIONS = ["👍","❤️","😂","😮","😢","🔥"];
+const MENU_MORE_REACTIONS = ["👍","👎","❤️","🧡","💛","💚","💙","💜","😂","😍","😮","😢","😡","🔥","🎉","👏","🙏","💯","✨","🚀","😭","🥳","🤔","👀"];
+let menuState = { post: null, section: null, trigger: null };
+let selectMode = false;
+const selectedPostIds = new Set();
 const FEED_CACHE_MAX = 50;
 let lastSyncAt = 0;
 let syncingFeed = false;
@@ -713,6 +733,379 @@ async function syncFeed() {
     syncEmptyState();
   } catch (_) {} finally { syncingFeed = false; }
 }
+
+// ============================================================
+//  Phase 2A: message action menu
+// ============================================================
+function closeMsgMenu() {
+  if (!msgMenu) return;
+  msgMenu.style.display = "none";
+  msgMenu.setAttribute("aria-hidden", "true");
+  msgMenuItems.innerHTML = "";
+  msgMenuReactions.innerHTML = "";
+  if (menuState.section) menuState.section.classList.remove("menu-open");
+  const focusBack = menuState.trigger || (menuState.section && menuState.section.querySelector(".bubble"));
+  menuState = { post: null, section: null, trigger: null };
+  if (focusBack && typeof focusBack.focus === "function") {
+    try { focusBack.focus({ preventScroll: true }); } catch (_) { focusBack.focus(); }
+  }
+}
+
+function menuItem(label, onClick, opts) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "msg-menu-item" + ((opts && opts.danger) ? " danger" : "");
+  b.setAttribute("role", "menuitem");
+  b.textContent = label;
+  b.addEventListener("click", async () => { closeMsgMenu(); try { await onClick(); } catch (_) { showToast("Action failed."); } });
+  return b;
+}
+
+function menuDivider() {
+  const d = document.createElement("div");
+  d.className = "msg-menu-divider";
+  d.setAttribute("role", "separator");
+  return d;
+}
+
+function postIsOwn(post) { return !!(currentUserId && post && post.authorId === currentUserId); }
+function canEditPost(post) { return postIsOwn(post) && (Date.now() - Number(post.timestamp || 0) <= 10 * 60 * 1000); }
+function canDeleteForEveryone(post) {
+  if (postIsOwn(post)) return true;
+  const r = currentRoom();
+  return !!(r && r.role === "owner" && post && post.roomId === currentRoomId);
+}
+
+async function copyPostText(post) {
+  const parts = [];
+  if (post && post.text) parts.push(post.text);
+  for (const f of ((post && post.files) || [])) parts.push(f.original || f.filename || "attachment");
+  const text = parts.join("\n").trim();
+  if (!text) { showToast("Nothing to copy."); return; }
+  try { await navigator.clipboard.writeText(text); showToast("Copied."); return; } catch (_) {}
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.left = "-9999px";
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand("copy"); showToast("Copied."); } catch (_) { showToast("Could not copy."); }
+  ta.remove();
+}
+
+async function starPost(post) {
+  const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/star`, { method: "POST" });
+  if (!res.ok) { const e = await parseJsonSafe(res).catch(() => ({})); showToast(e.error || "Could not star message."); return; }
+  const data = await parseJsonSafe(res).catch(() => ({}));
+  showToast(data && data.starred ? "Starred." : "Unstarred.");
+}
+
+async function hidePostForMe(post, section) {
+  const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/hide`, { method: "POST" });
+  if (!res.ok) { const e = await parseJsonSafe(res).catch(() => ({})); showToast(e.error || "Could not hide message."); return; }
+  if (section) section.remove();
+  removeFromFeedCache(currentRoomId, post.id);
+  syncEmptyState();
+  showToast("Deleted for you.");
+}
+
+async function reportPost(post) {
+  logEvent("message_reported", { post_id: post.id, room_id: post.roomId || null });
+  showToast("Report noted.");
+}
+
+function postInfoText(post) {
+  const when = new Date(Number(post.timestamp || Date.now())).toLocaleString();
+  const edited = post.editedAt ? new Date(post.editedAt).toLocaleString() : "no";
+  return `Sent: ${when}\nEdited: ${edited}`;
+}
+
+async function showPostInfo(post) {
+  try {
+    const res = await apiFetch(`/api/posts/${encodeURIComponent(post.id)}/info`);
+    if (!res.ok) { showToast(postInfoText(post)); return; }
+    const data = await parseJsonSafe(res);
+    const when = new Date(Number(data.timestamp || Date.now())).toLocaleString();
+    const edited = data.editedAt ? new Date(data.editedAt).toLocaleString() : "no";
+    showToast(`Sent: ${when} ? Edited: ${edited} ? Reads: ${Number(data.readCount || 0)}`);
+  } catch (_) { showToast(postInfoText(post)); }
+}
+
+function enterSelectMode(initialPost) {
+  selectMode = true;
+  selectedPostIds.clear();
+  if (initialPost && initialPost.id) selectedPostIds.add(initialPost.id);
+  document.body.classList.add("selecting");
+  if (msgSelectBar) { msgSelectBar.style.display = "flex"; msgSelectBar.setAttribute("aria-hidden","false"); }
+  syncSelectUi();
+  feed.querySelectorAll(".post-select").forEach(cb => { cb.checked = selectedPostIds.has(cb.closest(".post")?.dataset?.id); });
+}
+
+function exitSelectMode() {
+  selectMode = false;
+  selectedPostIds.clear();
+  document.body.classList.remove("selecting");
+  if (msgSelectBar) { msgSelectBar.style.display = "none"; msgSelectBar.setAttribute("aria-hidden","true"); }
+  feed.querySelectorAll(".post-select").forEach(cb => { cb.checked = false; });
+  syncSelectUi();
+}
+
+function selectedPosts() {
+  const out = [];
+  feed.querySelectorAll("section.post[data-id]").forEach(sec => {
+    if (selectedPostIds.has(sec.dataset.id)) out.push({ id: sec.dataset.id, section: sec, post: sec._post });
+  });
+  return out;
+}
+
+function syncSelectUi() {
+  const items = selectedPosts();
+  if (msgSelectCount) msgSelectCount.textContent = `${items.length} selected`;
+  const allCanDelete = items.length > 0 && items.every(i => i.post && canDeleteForEveryone(i.post));
+  if (msgSelectDelete) msgSelectDelete.disabled = !allCanDelete;
+  if (msgSelectStar) msgSelectStar.disabled = items.length === 0;
+  if (msgSelectCopy) msgSelectCopy.disabled = items.length === 0;
+}
+
+async function deleteSelected() {
+  const items = selectedPosts();
+  if (!items.length) return;
+  if (!items.every(i => i.post && canDeleteForEveryone(i.post))) { showToast("You can only delete your own selected messages."); return; }
+  for (const item of items) { await deletePost(item.id, item.section); }
+  exitSelectMode();
+}
+
+async function starSelected() {
+  for (const item of selectedPosts()) { if (item.post) await starPost(item.post); }
+  exitSelectMode();
+}
+
+async function copySelected() {
+  const text = selectedPosts().map(i => {
+    const p = i.post || {};
+    const parts = [];
+    if (p.text) parts.push(p.text);
+    for (const f of (p.files || [])) parts.push(f.original || f.filename || "attachment");
+    return parts.join(" ");
+  }).filter(Boolean).join("\n");
+  if (!text) return;
+  try { await navigator.clipboard.writeText(text); showToast("Copied."); } catch (_) { showToast("Could not copy."); }
+  exitSelectMode();
+}
+
+function buildMenu(post, section) {
+  msgMenuReactions.innerHTML = "";
+  msgMenuItems.innerHTML = "";
+  MENU_REACTIONS.forEach(emoji => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "msg-menu-react"; b.textContent = emoji;
+    b.setAttribute("aria-label", `React with ${emoji}`);
+    b.addEventListener("click", async () => { closeMsgMenu(); await toggleReaction(post.id, emoji); });
+    msgMenuReactions.appendChild(b);
+  });
+  const more = document.createElement("button");
+  more.type = "button"; more.className = "msg-menu-react"; more.textContent = "+";
+  more.title = "More reactions";
+  more.setAttribute("aria-label", "More reactions");
+  more.addEventListener("click", () => {
+    msgMenuReactions.innerHTML = "";
+    MENU_MORE_REACTIONS.forEach(emoji => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "msg-menu-react"; b.textContent = emoji;
+      b.setAttribute("aria-label", `React with ${emoji}`);
+      b.addEventListener("click", async () => { closeMsgMenu(); await toggleReaction(post.id, emoji); });
+      msgMenuReactions.appendChild(b);
+    });
+  });
+  msgMenuReactions.appendChild(more);
+
+  msgMenuItems.appendChild(menuItem("Reply", async () => setReplyTo(post)));
+  msgMenuItems.appendChild(menuItem("Copy", async () => copyPostText(post)));
+  msgMenuItems.appendChild(menuItem("Forward", async () => copyPostText(post)));
+  // Pin: hidden when user cannot pin (no pin feature). Intentionally omitted.
+  msgMenuItems.appendChild(menuItem("Star", async () => starPost(post)));
+  msgMenuItems.appendChild(menuDivider());
+  msgMenuItems.appendChild(menuItem("Select", async () => enterSelectMode(post)));
+  msgMenuItems.appendChild(menuDivider());
+  if (postIsOwn(post)) {
+    if (canEditPost(post)) msgMenuItems.appendChild(menuItem("Edit", async () => startEditPost(post, section)));
+    msgMenuItems.appendChild(menuItem("Info", async () => showPostInfo(post)));
+  } else {
+    msgMenuItems.appendChild(menuItem("Report", async () => reportPost(post)));
+  }
+  const canDeleteEveryone = canDeleteForEveryone(post);
+  if (canDeleteEveryone || MESSAGE_MENU_ON) {
+    msgMenuItems.appendChild(menuDivider());
+    if (canDeleteEveryone) msgMenuItems.appendChild(menuItem("Delete for everyone", async () => deletePost(post.id, section), { danger: true }));
+    msgMenuItems.appendChild(menuItem("Delete for me", async () => hidePostForMe(post, section), { danger: true }));
+  }
+}
+
+function positionMenu(anchorRect) {
+  msgMenu.style.display = "block";
+  msgMenu.style.visibility = "hidden";
+  const mw = msgMenu.offsetWidth || 280;
+  const mh = msgMenu.offsetHeight || 300;
+  let left = anchorRect.right - mw;
+  let top = anchorRect.bottom + 8;
+  if (left < 8) left = 8;
+  if (left + mw > window.innerWidth - 8) left = window.innerWidth - mw - 8;
+  if (top + mh > window.innerHeight - 8) top = anchorRect.top - mh - 8;
+  if (top < 8) top = 8;
+  msgMenu.style.left = left + "px";
+  msgMenu.style.top = top + "px";
+  msgMenu.style.visibility = "visible";
+  msgMenu.setAttribute("aria-hidden", "false");
+}
+
+function openMsgMenu(post, section, trigger, anchorRect) {
+  if (!MESSAGE_MENU_ON || !msgMenu || !post || !section) return;
+  closeMsgMenu();
+  menuState = { post, section, trigger: trigger || null };
+  section.classList.add("menu-open");
+  buildMenu(post, section);
+  positionMenu(anchorRect || (trigger || section.querySelector(".bubble") || section).getBoundingClientRect());
+  const first = msgMenu.querySelector(".msg-menu-react, .msg-menu-item");
+  if (first) try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); }
+}
+
+function wireMessageMenu(section, post) {
+  if (!MESSAGE_MENU_ON) return;
+  const bubble = section.querySelector(".bubble");
+  if (!bubble) return;
+  bubble.tabIndex = 0;
+  section._post = post;
+  section.classList.toggle("select-mode", selectMode);
+
+  let chevron = bubble.querySelector(".msg-chevron");
+  if (!chevron) {
+    chevron = document.createElement("button");
+    chevron.type = "button";
+    chevron.className = "msg-chevron";
+    chevron.setAttribute("aria-label", "Message actions");
+    chevron.textContent = "▾";
+    bubble.appendChild(chevron);
+  }
+  chevron.addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (selectMode) return;
+    openMsgMenu(post, section, chevron, chevron.getBoundingClientRect());
+  });
+
+  bubble.addEventListener("contextmenu", (e) => {
+    if (selectMode) return;
+    const sel = window.getSelection && window.getSelection();
+    if (sel && sel.toString().trim()) return;
+    e.preventDefault();
+    openMsgMenu(post, section, bubble, { top: e.clientY, bottom: e.clientY, left: e.clientX, right: e.clientX, width: 0, height: 0, right: e.clientX });
+  });
+
+  let pressTimer = null;
+  let startX = 0; let startY = 0;
+  bubble.addEventListener("touchstart", (e) => {
+    if (selectMode) return;
+    if (!e.touches || e.touches.length !== 1) return;
+    startX = e.touches[0].clientX; startY = e.touches[0].clientY;
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => {
+      pressTimer = null;
+      try { if (navigator.vibrate) navigator.vibrate(10); } catch (_) {}
+      openMsgMenu(post, section, bubble, bubble.getBoundingClientRect());
+    }, 500);
+  }, { passive: true });
+  bubble.addEventListener("touchmove", (e) => {
+    if (!pressTimer || !e.touches || !e.touches.length) return;
+    const dx = Math.abs(e.touches[0].clientX - startX);
+    const dy = Math.abs(e.touches[0].clientY - startY);
+    if (dx > 10 || dy > 10) { clearTimeout(pressTimer); pressTimer = null; }
+  }, { passive: true });
+  bubble.addEventListener("touchend", () => { clearTimeout(pressTimer); pressTimer = null; }, { passive: true });
+  bubble.addEventListener("touchcancel", () => { clearTimeout(pressTimer); pressTimer = null; }, { passive: true });
+
+  bubble.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      const tag = (e.target && e.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON" || tag === "A") return;
+      e.preventDefault();
+      openMsgMenu(post, section, bubble, bubble.getBoundingClientRect());
+    }
+  });
+
+  let cb = section.querySelector(".post-select");
+  if (!cb) {
+    cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "post-select";
+    cb.setAttribute("aria-label", "Select message");
+    cb.addEventListener("change", () => {
+      if (cb.checked) selectedPostIds.add(post.id); else selectedPostIds.delete(post.id);
+      syncSelectUi();
+    });
+    section.insertBefore(cb, section.firstChild);
+  }
+  cb.checked = selectedPostIds.has(post.id);
+}
+
+document.addEventListener("click", (e) => {
+  if (!msgMenu || msgMenu.style.display === "none") return;
+  if (msgMenu.contains(e.target)) return;
+  if (e.target && e.target.closest && e.target.closest(".msg-chevron")) return;
+  closeMsgMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (msgMenu && msgMenu.style.display !== "none") { e.preventDefault(); closeMsgMenu(); return; }
+    if (selectMode) { exitSelectMode(); return; }
+  }
+  if (!msgMenu || msgMenu.style.display === "none") return;
+  const items = [...msgMenu.querySelectorAll(".msg-menu-react, .msg-menu-item")];
+  if (!items.length) return;
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown") { e.preventDefault(); (items[(idx + 1) % items.length] || items[0]).focus(); }
+  if (e.key === "ArrowUp") { e.preventDefault(); (items[(idx - 1 + items.length) % items.length] || items[0]).focus(); }
+});
+window.addEventListener("scroll", () => { if (msgMenu && msgMenu.style.display !== "none") closeMsgMenu(); }, true);
+window.addEventListener("resize", () => { if (msgMenu && msgMenu.style.display !== "none") closeMsgMenu(); });
+
+if (msgSelectCancel) msgSelectCancel.addEventListener("click", exitSelectMode);
+if (msgSelectDelete) msgSelectDelete.addEventListener("click", () => { deleteSelected().catch(() => showToast("Could not delete selected messages.")); });
+if (msgSelectStar) msgSelectStar.addEventListener("click", () => { starSelected().catch(() => showToast("Could not star selected messages.")); });
+if (msgSelectCopy) msgSelectCopy.addEventListener("click", () => { copySelected().catch(() => showToast("Could not copy selected messages.")); });
+
+async function openStarred() {
+  if (!starredOverlay) return;
+  starredOverlay.style.display = "flex";
+  starredOverlay.setAttribute("aria-hidden", "false");
+  if (starredList) starredList.innerHTML = "<div class='notify-modal-sub'>Loading...</div>";
+  try {
+    const res = await apiFetch("/api/posts/starred?limit=50");
+    if (!res.ok) { if (starredList) starredList.innerHTML = "<div class='notify-modal-sub'>Could not load starred messages.</div>"; return; }
+    const items = await parseJsonSafe(res);
+    if (!starredList) return;
+    starredList.innerHTML = "";
+    if (!Array.isArray(items) || !items.length) { starredList.innerHTML = "<div class='notify-modal-sub'>No starred messages.</div>"; return; }
+    items.forEach(post => {
+      const row = document.createElement("div");
+      row.style.padding = "8px 0";
+      row.style.borderBottom = "1px solid var(--border)";
+      const meta = document.createElement("div");
+      meta.style.fontSize = ".75rem"; meta.style.color = "var(--text-sub)";
+      meta.textContent = (post.author || "?") + " · " + formatTime(post.timestamp);
+      const body = document.createElement("div");
+      body.style.whiteSpace = "pre-wrap"; body.style.wordBreak = "break-word";
+      body.textContent = post.text || (post.files && post.files[0] ? (post.files[0].original || "Attachment") : "");
+      row.appendChild(meta); row.appendChild(body);
+      starredList.appendChild(row);
+    });
+  } catch (_) {
+    if (starredList) starredList.innerHTML = "<div class='notify-modal-sub'>Could not load starred messages.</div>";
+  }
+}
+function closeStarred() {
+  if (!starredOverlay) return;
+  starredOverlay.style.display = "none";
+  starredOverlay.setAttribute("aria-hidden", "true");
+}
+if (starredBtn) starredBtn.addEventListener("click", openStarred);
+if (starredClose) starredClose.addEventListener("click", closeStarred);
+if (starredOverlay) starredOverlay.addEventListener("click", (e) => { if (e.target === starredOverlay) closeStarred(); });
 
 
 async function loadPosts() {
@@ -2009,11 +2402,13 @@ function applySession(session) {
     currentUserId = nextId;
     currentUser   = displayNameOf(session.user);
     if (notifyBtn) notifyBtn.style.display = "";
+    if (starredBtn) starredBtn.style.display = MESSAGE_MENU_ON ? "" : "none";
   } else {
     accessToken   = null;
     currentUserId = null;
     currentUser   = null;
     if (notifyBtn) notifyBtn.style.display = "none";
+    if (starredBtn) starredBtn.style.display = "none";
   }
 }
 

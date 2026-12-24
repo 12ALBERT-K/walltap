@@ -46,6 +46,7 @@ const MAX_FILES                 = Number(process.env.MAX_FILES || 5);
 // The client refreshes expired attachment URLs via /api/posts/refresh-files.
 const SIGNED_URL_TTL_SECONDS    = Number(process.env.SIGNED_URL_TTL_SECONDS || 60 * 60);
 const OUTBOX_ENABLED = process.env.OUTBOX_ENABLED !== "0";
+const MESSAGE_MENU_ENABLED = process.env.MESSAGE_MENU_ENABLED !== "0";
 const SYNC_MAX_DAYS = 7;
 const SYNC_MAX_ITEMS = 200;
 const DB_SSL_REJECT_UNAUTHORIZED = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
@@ -154,9 +155,46 @@ const SCHEMA_SQL = `
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (post_id, user_id, emoji)
   );
+  ALTER TABLE post_reactions ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
   CREATE INDEX IF NOT EXISTS post_reactions_post_idx ON post_reactions(post_id);
   ALTER TABLE post_reactions ENABLE ROW LEVEL SECURITY;
   REVOKE ALL ON public.post_reactions FROM anon, authenticated;
+  -- Phase 2A: one reaction per user per message (same emoji removes, different replaces).
+  DO $migration$
+  BEGIN
+    IF EXISTS (
+      SELECT 1 FROM information_schema.key_column_usage
+      WHERE table_schema = 'public' AND table_name = 'post_reactions'
+        AND constraint_name = 'post_reactions_pkey' AND column_name = 'emoji'
+    ) THEN
+      DELETE FROM post_reactions a USING post_reactions b
+        WHERE a.post_id = b.post_id AND a.user_id = b.user_id
+          AND (a.created_at < b.created_at OR (a.created_at = b.created_at AND a.ctid < b.ctid));
+      ALTER TABLE post_reactions DROP CONSTRAINT post_reactions_pkey;
+      ALTER TABLE post_reactions ADD PRIMARY KEY (post_id, user_id);
+    END IF;
+  END
+  $migration$;
+
+  CREATE TABLE IF NOT EXISTS post_stars (
+    user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    post_id text NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, post_id)
+  );
+  CREATE INDEX IF NOT EXISTS post_stars_user_idx ON post_stars(user_id, created_at DESC);
+  ALTER TABLE post_stars ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.post_stars FROM anon, authenticated;
+
+  CREATE TABLE IF NOT EXISTS post_hidden (
+    user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    post_id text NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, post_id)
+  );
+  CREATE INDEX IF NOT EXISTS post_hidden_user_idx ON post_hidden(user_id, created_at DESC);
+  ALTER TABLE post_hidden ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.post_hidden FROM anon, authenticated;
 
   -- Defense in depth for direct PostgREST readers: a post_files row is visible
   -- only when its post is public (room_id IS NULL) or the caller is a member of
@@ -504,7 +542,8 @@ app.get("/config.js", (req, res) => {
   res.send(
     `window.SUPABASE_URL=${JSON.stringify(SUPABASE_URL)};` +
     `window.SUPABASE_ANON_KEY=${JSON.stringify(SUPABASE_ANON_KEY)};` +
-    `window.OUTBOX_ENABLED=${JSON.stringify(OUTBOX_ENABLED)};`
+    `window.OUTBOX_ENABLED=${JSON.stringify(OUTBOX_ENABLED)};` +
+    `window.MESSAGE_MENU_ENABLED=${JSON.stringify(MESSAGE_MENU_ENABLED)};`
   );
 });
 
@@ -854,7 +893,12 @@ async function moveFilesAway(postIds) {
   }
 }
 
-const REACTION_EMOJIS = new Set(["👍", "❤️", "😂", "😮", "😢", "🔥"]);
+// Curated reaction palette shared with public/app.js (quick 6 + 24-picker).
+const REACTION_EMOJIS = new Set([
+  "👍", "👎", "❤️", "🧡", "💛", "💚", "💙", "💜",
+  "😂", "😍", "😮", "😢", "😡", "🔥", "🎉", "👏",
+  "🙏", "💯", "✨", "🚀", "😭", "🥳", "🤔", "👀"
+]);
 
 async function fetchReactionsByPost(postIds, userId) {
   const byId = new Map();
@@ -1305,15 +1349,57 @@ app.get("/api/posts/sync", getLimiter, requireAuth, asyncHandler(async (req, res
   let rows = [...createdRows, ...editedRows];
   const seen = new Set();
   let uniq = rows.filter(r => { if (!r || seen.has(r.id)) return false; seen.add(r.id); return true; });
-  const filesByPost = await fetchFilesByPost(uniq.map(r => r.id));
-  const reactionsByPost = await fetchReactionsByPost(uniq.map(r => r.id), req.user.id);
+  let ids = uniq.map(r => r.id);
+  const hiddenIds = new Set();
+  if (ids.length) {
+    const { data: hiddenRows } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).in("post_id", ids);
+    for (const h of (hiddenRows || [])) hiddenIds.add(h.post_id);
+  }
+  if (hiddenIds.size) {
+    createdRows = createdRows.filter(r => !hiddenIds.has(r.id));
+    editedRows = editedRows.filter(r => !hiddenIds.has(r.id));
+    uniq = uniq.filter(r => !hiddenIds.has(r.id));
+    ids = uniq.map(r => r.id);
+  }
+  const filesByPost = await fetchFilesByPost(ids);
+  const reactionsByPost = await fetchReactionsByPost(ids, req.user.id);
   const replyIds = uniq.map(r => r.reply_to).filter(Boolean);
   const replies = await fetchReplyTargets(replyIds);
   const posts = await Promise.all(createdRows.map(r => rowToPost(r, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies })));
   const edited = await Promise.all(editedRows.map(r => rowToPost(r, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies })));
   const tombstones = (deletedRes.data || []).map(r => ({ id: r.id, deletedAt: r.deleted_at }));
+  for (const hid of hiddenIds) tombstones.push({ id: hid, deletedAt: new Date(now).toISOString(), hidden: true });
 
   res.json({ posts, edited, tombstones, since, serverTime: now });
+}));
+
+// Registered before /api/posts/:id so "starred" is not parsed as a post id.
+app.get("/api/posts/starred", getLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensureMessageMenu(res)) return;
+  const rawLimit = Number.parseInt(req.query.limit, 10);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, MAX_PAGE_SIZE) : DEFAULT_PAGE_SIZE;
+  const { data: stars, error } = await supabase
+    .from("post_stars").select("post_id, created_at").eq("user_id", req.user.id)
+    .order("created_at", { ascending: false }).limit(limit);
+  if (error) return res.status(500).json({ error: "Failed to load starred messages." });
+  const ids = (stars || []).map(s => s.post_id);
+  if (!ids.length) return res.json([]);
+  const { data: rows } = await supabase.from("posts").select("*").in("id", ids).is("deleted_at", null);
+  const byId = new Map((rows || []).map(r => [r.id, r]));
+  // filter by room membership / hidden-for-me
+  const { data: hiddenRows } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).in("post_id", ids);
+  const hidden = new Set((hiddenRows || []).map(r => r.post_id));
+  const out = [];
+  for (const s of (stars || [])) {
+    const row = byId.get(s.post_id);
+    if (!row || hidden.has(row.id)) continue;
+    if (row.room_id && !(await membershipOf(row.room_id, req.user.id))) continue;
+    out.push(row);
+  }
+  const filesByPost = await fetchFilesByPost(out.map(r => r.id));
+  const reactionsByPost = await fetchReactionsByPost(out.map(r => r.id), req.user.id);
+  const replies = await fetchReplyTargets(out.map(r => r.reply_to));
+  res.json(await Promise.all(out.map(r => rowToPost(r, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies }))));
 }));
 
 app.get("/api/posts/:id", getLimiter, requireAuth, asyncHandler(async (req, res) => {
@@ -1324,6 +1410,8 @@ app.get("/api/posts/:id", getLimiter, requireAuth, asyncHandler(async (req, res)
   if (row.room_id && !(await membershipOf(row.room_id, req.user.id))) {
     return res.status(404).json({ error: "Post not found." });
   }
+  const { data: hidden } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).eq("post_id", row.id).maybeSingle();
+  if (hidden) return res.status(404).json({ error: "Post not found." });
   const files = await fetchFilesByPost([row.id]);
   const reactions = await fetchReactionsByPost([row.id], req.user.id);
   const replies = await fetchReplyTargets([row.reply_to]);
@@ -1364,11 +1452,18 @@ app.get("/api/posts", getLimiter, requireAuth, asyncHandler(async (req, res) => 
     if (postErr) throw postErr;
     rows.reverse();
 
-    const postIds = rows.map(r => r.id);
+    let visibleRows = rows;
+    if (visibleRows.length) {
+      const { data: hiddenRows } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).in("post_id", visibleRows.map(r => r.id));
+      const hidden = new Set((hiddenRows || []).map(r => r.post_id));
+      if (hidden.size) visibleRows = visibleRows.filter(r => !hidden.has(r.id));
+    }
+
+    const postIds = visibleRows.map(r => r.id);
     const filesById = await fetchFilesByPost(postIds);
     const reactions = await fetchReactionsByPost(postIds, req.user.id);
-    const replies = await fetchReplyTargets(rows.map(r => r.reply_to));
-    res.json(await Promise.all(rows.map(row => rowToPost(row, filesById.get(row.id) || [], { reactions, replies }))));
+    const replies = await fetchReplyTargets(visibleRows.map(r => r.reply_to));
+    res.json(await Promise.all(visibleRows.map(row => rowToPost(row, filesById.get(row.id) || [], { reactions, replies }))));
   } catch (err) {
     console.error("GET /api/posts failed:", err.stack || err.message);
     res.status(500).json({ error: "Failed to load posts." });
@@ -1603,14 +1698,17 @@ app.post("/api/posts/:id/reactions", reactionLimiter, requireAuth, asyncHandler(
     if (!m) return res.status(404).json({ error: "Post not found." });
   }
 
+  // One reaction per user per message: same emoji toggles off; different replaces.
   const { data: existing } = await supabase
-    .from("post_reactions").select("post_id").eq("post_id", id).eq("user_id", req.user.id).eq("emoji", emoji).maybeSingle();
+    .from("post_reactions").select("emoji").eq("post_id", id).eq("user_id", req.user.id).maybeSingle();
   let reacted = false;
-  if (existing) {
-    await supabase.from("post_reactions").delete().eq("post_id", id).eq("user_id", req.user.id).eq("emoji", emoji);
+  if (existing && existing.emoji === emoji) {
+    await supabase.from("post_reactions").delete().eq("post_id", id).eq("user_id", req.user.id);
   } else {
-    const { error: insErr } = await supabase.from("post_reactions").insert({ post_id: id, user_id: req.user.id, emoji });
-    if (insErr) return res.status(500).json({ error: "Failed to react." });
+    const { error: upErr } = await supabase
+      .from("post_reactions")
+      .upsert({ post_id: id, user_id: req.user.id, emoji, created_at: new Date().toISOString() }, { onConflict: "post_id,user_id" });
+    if (upErr) return res.status(500).json({ error: "Failed to react." });
     reacted = true;
   }
 
@@ -1655,6 +1753,71 @@ app.post("/api/posts/:id/edit", editLimiter, requireAuth, asyncHandler(async (re
 }));
 
 // ── DELETE /api/posts/:id ─────────────────────────────────────
+
+// --- Phase 2A: message menu endpoints (flagged) ---
+function ensureMessageMenu(res) {
+  if (!MESSAGE_MENU_ENABLED) { res.status(404).json({ error: "Not found." }); return false; }
+  return true;
+}
+
+async function loadVisiblePostForUser(postId, userId) {
+  const { data: row, error } = await supabase
+    .from("posts").select("*").eq("id", postId).is("deleted_at", null).maybeSingle();
+  if (error) return { error: "Failed to load post." };
+  if (!row) return { notFound: true };
+  if (row.room_id && !(await membershipOf(row.room_id, userId))) return { notFound: true };
+  // hidden-for-me
+  const { data: hidden } = await supabase.from("post_hidden").select("post_id").eq("user_id", userId).eq("post_id", postId).maybeSingle();
+  if (hidden) return { notFound: true };
+  return { row };
+}
+
+const starLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
+app.post("/api/posts/:id/star", starLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensureMessageMenu(res)) return;
+  const { id } = req.params;
+  const found = await loadVisiblePostForUser(id, req.user.id);
+  if (found.error) return res.status(500).json({ error: found.error });
+  if (found.notFound) return res.status(404).json({ error: "Post not found." });
+  const { data: existing } = await supabase.from("post_stars").select("post_id").eq("user_id", req.user.id).eq("post_id", id).maybeSingle();
+  let starred = false;
+  if (existing) {
+    await supabase.from("post_stars").delete().eq("user_id", req.user.id).eq("post_id", id);
+  } else {
+    const { error: insErr } = await supabase.from("post_stars").insert({ user_id: req.user.id, post_id: id });
+    if (insErr) return res.status(500).json({ error: "Failed to star post." });
+    starred = true;
+  }
+  res.json({ id, starred });
+}));
+
+const hideLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
+app.post("/api/posts/:id/hide", hideLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensureMessageMenu(res)) return;
+  const { id } = req.params;
+  const { data: row, error } = await supabase.from("posts").select("id, room_id").eq("id", id).is("deleted_at", null).maybeSingle();
+  if (error) return res.status(500).json({ error: "Failed to hide post." });
+  if (!row) return res.status(404).json({ error: "Post not found." });
+  if (row.room_id && !(await membershipOf(row.room_id, req.user.id))) return res.status(404).json({ error: "Post not found." });
+  const { error: insErr } = await supabase.from("post_hidden").upsert({ user_id: req.user.id, post_id: id }, { onConflict: "user_id,post_id" });
+  if (insErr) return res.status(500).json({ error: "Failed to hide post." });
+  res.json({ id, hidden: true });
+}));
+
+app.get("/api/posts/:id/info", getLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensureMessageMenu(res)) return;
+  const { id } = req.params;
+  const found = await loadVisiblePostForUser(id, req.user.id);
+  if (found.error) return res.status(500).json({ error: found.error });
+  if (found.notFound) return res.status(404).json({ error: "Post not found." });
+  const row = found.row;
+  // Info is for own messages (per spec). Still do not leak room existence.
+  if (row.author_id !== req.user.id) return res.status(403).json({ error: "Forbidden." });
+  const { data: reads } = row.room_id
+    ? await supabase.from("room_reads").select("user_id, last_read_at").eq("room_id", row.room_id).gte("last_read_at", row.timestamp)
+    : { data: [] };
+  res.json({ id: row.id, authorId: row.author_id, timestamp: row.timestamp, editedAt: row.edited_at || null, roomId: row.room_id || null, readCount: (reads || []).filter(r => r.user_id !== row.author_id).length });
+}));
 
 app.delete("/api/posts/:id", requireAuth, asyncHandler(async (req, res) => {
   const { id } = req.params;

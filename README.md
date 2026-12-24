@@ -102,6 +102,7 @@ Schema is applied to your Supabase project automatically on boot
 | `STORAGE_BUCKET` | default `uploads` |
 | `SIGNED_URL_TTL_SECONDS` | default 604800 |
 | `OUTBOX_ENABLED` | default `1`; `0` disables the offline outbox and `/api/posts/sync` |
+| `MESSAGE_MENU_ENABLED` | default `1`; `0` disables the Phase 2A message action menu and its endpoints |
 
 After first boot, confirm the log shows `Schema → ensured` and
 `bucket "uploads" ready (private)`, then create your admin account with
@@ -189,7 +190,7 @@ More detail in [`ROADMAP.md`](ROADMAP.md).
 - Room posts use a content-free realtime signal (`room-activity`) on the existing private `board` channel; clients fetch the post via a membership-checked endpoint.
 - Owners can rotate the invite code, remove members, or delete the room. Deleting/closing a room soft-deletes its posts and moves files to `deleted/`.
 - Rooms also carry low-friction chat state: throttled typing signals, read markers (`last_read_at`, surfaced as seen ticks), reactions, reply quotes, and a 10-minute author edit window. Room reactions/edits stay content-free in realtime; clients refetch the single post through the membership-checked endpoint.
-- Room schema is created by `initSchema()` on server start (service-role only: `rooms`, `room_members`, `posts.room_id`, `posts.reply_to`, `posts.edited_at`, `post_reactions`).
+- Room schema is created by `initSchema()` on server start (service-role only: `rooms`, `room_members`, `posts.room_id`, `posts.reply_to`, `posts.edited_at`, `post_reactions`, `post_stars`, `post_hidden`).
 
 ## Environment variables
 
@@ -209,6 +210,7 @@ SIGNED_URL_TTL_SECONDS=3600      # default 1h; client re-signs on demand
 STARTUP_RETRY_MS=5000            # schema/storage retry backoff
 STARTUP_RETRY_MAX_MS=60000
 OUTBOX_ENABLED=1                 # 0 disables offline outbox + /api/posts/sync
+MESSAGE_MENU_ENABLED=1           # 0 disables Phase 2A message action menu
 
 # TURN relay for calls (optional; STUN-only without it)
 TURN_URLS=turn:turn.example.com:3478?transport=udp
@@ -273,6 +275,43 @@ them to the browser or the admin dashboard.
   different user: no queued message, draft, or cached post from the prior user
   should be visible. On mobile, send while offline, background the PWA, then
   restore connectivity to confirm the service-worker nudge flushes the queue.
+
+## Message action menu (Phase 2A)
+
+Enabled by default behind `MESSAGE_MENU_ENABLED` (also exposed to the browser at
+`/config.js`); set `MESSAGE_MENU_ENABLED=0` to hide the menu, starred view, and
+multi-select UI and return `404` from the phase's endpoints.
+
+- **Open:** hover the chevron or right-click a bubble on desktop; long-press
+  (~500 ms) on touch; or focus a bubble and press `Enter`/`Menu`. The popover
+  flips to stay in the viewport, supports arrow keys and `Esc`, closes on
+  outside click/scroll/action, returns focus to the bubble, uses 44 px targets,
+  and respects `prefers-reduced-motion`. Text selection still works.
+- **Quick reactions:** six emoji plus a curated 24-emoji palette (`+`). Each user
+  has **one** reaction per message: the same emoji removes it, a different emoji
+  replaces it (schema keeps the latest row on migration). Broadcasts stay
+  content-free.
+- **Actions:** Reply (quote in the same feed), Copy (text + attachment names),
+  Forward, Star, Select, Report, Delete (own "Delete for everyone" via the
+  existing soft delete, or "Delete for me" via `post_hidden`), and — for your
+  own messages — Edit within 10 minutes and Info. Pin is omitted (no pin
+  permission exists). There is no "Ask AI" entry.
+- **Starring / hiding:** `post_stars` is private to the user and never
+  broadcast; `GET /api/posts/starred` lists your stars. `post_hidden` hides a
+  post only for you across the feed, single-post fetch, sync (as a tombstone),
+  and starred view. Both tables have RLS enabled and are revoked from
+  `anon`/`authenticated`. Multi-select Delete is enabled only when every
+  selected message is deletable by you.
+- **Access control:** every endpoint requires auth and checks room membership
+  or post visibility server-side; non-members receive the same `404` as a
+  missing post, and non-authors receive `403` on Info/Edit.
+
+**Manual verification:** on desktop open the menu with hover/right-click and
+keyboard; on a phone long-press a bubble. React, replace, and remove a
+reaction; star a message and open "Starred messages" in another browser to
+confirm it is private; hide a message for yourself and confirm the other
+browser still sees it; verify multi-select Delete is disabled when another
+user's message is selected.
 
 ## Engagement notifications
 
