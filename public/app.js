@@ -129,6 +129,20 @@ const roomInfoLeave = document.getElementById("roominfo-leave");
 const roomInfoDelete = document.getElementById("roominfo-delete");
 const roomInfoError = document.getElementById("roominfo-error");
 const roomInfoClose = document.getElementById("roominfo-close");
+const forwardOverlay = document.getElementById("forward-overlay");
+const forwardList = document.getElementById("forward-list");
+const forwardWarn = document.getElementById("forward-warn");
+const forwardSend = document.getElementById("forward-send");
+const forwardClose = document.getElementById("forward-close");
+const reportOverlay = document.getElementById("report-overlay");
+const reportReason = document.getElementById("report-reason");
+const reportNote = document.getElementById("report-note");
+const reportSend = document.getElementById("report-send");
+const reportClose = document.getElementById("report-close");
+const reportError = document.getElementById("report-error");
+const pinBanner = document.getElementById("pin-banner");
+const pinBannerText = document.getElementById("pin-banner-text");
+const pinBannerBtn = document.getElementById("pin-banner-btn");
 
 const onlineBar       = document.getElementById("online-bar");
 const onlineList      = document.getElementById("online-list");
@@ -183,6 +197,9 @@ const localIds  = new Set();
 let replyToPost = null;
 let outboxFlushing = false;
 const REACTION_EMOJIS = ["👍","❤️","😂","😮","😢","🔥"];
+let pinnedPosts = []; // [{id,text,author,...}] for current room
+let forwardTargetPost = null;
+let reportTargetPost = null;
 
 // ── Calls state (Phase 3) ────────────────────────────────────
 // Default ICE servers; replaced with the server's list (which may include
@@ -424,6 +441,12 @@ function createPostElement(post) {
   const quote = renderReplyQuote(post);
   if (quote) bubble.appendChild(quote);
 
+  if (post.forwarded) {
+    const fwd = document.createElement("span");
+    fwd.className = "forwarded-label";
+    fwd.textContent = "Forwarded";
+    bubble.appendChild(fwd);
+  }
   if (post.text) {
     const textEl = document.createElement("p");
     textEl.classList.add("post-text");
@@ -635,6 +658,9 @@ const OUTBOX_ON = window.OUTBOX_ENABLED !== false;
 const MESSAGE_MENU_ON = window.message_menu !== undefined
   ? !/^(0|false|off|no)$/i.test(String(window.message_menu).trim())
   : window.MESSAGE_MENU_ENABLED !== false;
+const FORWARD_ON = window.forward !== false;
+const PINS_ON = window.pins !== false;
+const REPORTS_ON = window.reports !== false;
 const MENU_REACTIONS = ["👍","❤️","😂","😮","😢","🔥"];
 const MENU_MORE_REACTIONS = ["👍","👎","❤️","🧡","💛","💚","💙","💜","😂","😍","😮","😢","😡","🔥","🎉","👏","🙏","💯","✨","🚀","😭","🥳","🤔","👀"];
 let menuState = { post: null, section: null, trigger: null, anchorRect: null };
@@ -794,6 +820,13 @@ function canDeleteForEveryone(post) {
   const r = currentRoom();
   return !!(r && r.role === "owner" && post && post.roomId === currentRoomId);
 }
+function canPinInCurrentRoom() {
+  const r = currentRoom();
+  return !!(PINS_ON && r && r.role === "owner" && currentRoomId);
+}
+function isPinned(postId) {
+  return pinnedPosts.some(p => p && p.id === postId);
+}
 
 async function copyPostText(post) {
   const parts = [];
@@ -825,9 +858,177 @@ async function hidePostForMe(post, section) {
   showToast("Deleted for you.");
 }
 
+function closeForwardModal() {
+  forwardTargetPost = null;
+  if (forwardOverlay) { forwardOverlay.classList.remove("show"); forwardOverlay.setAttribute("aria-hidden", "true"); }
+  if (forwardList) forwardList.innerHTML = "";
+  if (forwardWarn) forwardWarn.classList.remove("show");
+  if (forwardSend) forwardSend.disabled = false;
+}
+
+function renderForwardTargets(post) {
+  if (!forwardList) return;
+  forwardList.innerHTML = "";
+  const targets = [{ id: null, name: "Public board", kind: "public" }].concat(
+    (myRooms || []).filter(r => r && r.id).map(r => ({ id: r.id, name: r.name || "Room", kind: "room" }))
+  );
+  const fromPrivate = !!(post && post.roomId);
+  if (forwardWarn) forwardWarn.classList.toggle("show", fromPrivate);
+  targets.forEach(t => {
+    const label = document.createElement("label");
+    label.className = "forward-option";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = t.id === null ? "public" : t.id;
+    cb.dataset.kind = t.kind;
+    cb.addEventListener("change", () => {
+      const checked = forwardList.querySelectorAll("input:checked").length;
+      if (checked > 5) { cb.checked = false; showToast("You can forward to up to 5 chats."); }
+    });
+    const text = document.createElement("span");
+    text.textContent = t.name + (t.id === null ? " (public)" : "");
+    label.appendChild(cb);
+    label.appendChild(text);
+    forwardList.appendChild(label);
+  });
+}
+
+function openForwardModal(post) {
+  if (!FORWARD_ON) { showToast("Forward is not available."); return; }
+  if (!post || !post.id) return;
+  forwardTargetPost = post;
+  renderForwardTargets(post);
+  if (forwardOverlay) { forwardOverlay.classList.add("show"); forwardOverlay.setAttribute("aria-hidden", "false"); }
+}
+
+async function submitForward() {
+  if (!forwardTargetPost || !forwardList) return;
+  const checked = Array.from(forwardList.querySelectorAll("input:checked"));
+  if (!checked.length) { showToast("Choose at least one chat."); return; }
+  if (checked.length > 5) { showToast("You can forward to up to 5 chats."); return; }
+  const targets = checked.map(cb => cb.value === "public" ? null : cb.value);
+  if (forwardTargetPost.roomId) {
+    const names = checked.map(cb => cb.closest("label")?.textContent?.trim() || "a destination").slice(0, 3).join(", ");
+    const ok = confirm(`Forward this private-room message to ${names}${checked.length > 3 ? "..." : ""}? Its text and attachments will be copied.`);
+    if (!ok) return;
+  }
+  if (forwardSend) forwardSend.disabled = true;
+  try {
+    const res = await apiFetch(`/api/posts/${encodeURIComponent(forwardTargetPost.id)}/forward`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ targets })
+    });
+    const data = await parseJsonSafe(res).catch(() => ({}));
+    if (!res.ok) { showToast(data.error || "Could not forward message."); return; }
+    closeForwardModal();
+    showToast(`Forwarded to ${data.count || targets.length} chat${(data.count || targets.length) === 1 ? "" : "s"}.`);
+  } catch (_) {
+    showToast("Could not forward message.");
+  } finally {
+    if (forwardSend) forwardSend.disabled = false;
+  }
+}
+
+function closeReportModal() {
+  reportTargetPost = null;
+  if (reportOverlay) { reportOverlay.classList.remove("show"); reportOverlay.setAttribute("aria-hidden", "true"); }
+  if (reportReason) reportReason.value = "spam";
+  if (reportNote) reportNote.value = "";
+  if (reportError) reportError.textContent = "";
+  if (reportSend) reportSend.disabled = false;
+}
+
+function openReportModal(post) {
+  if (!REPORTS_ON) { showToast("Reporting is not available."); return; }
+  if (!post || !post.id) return;
+  if (postIsOwn(post)) { showToast("You can't report your own message."); return; }
+  reportTargetPost = post;
+  if (reportError) reportError.textContent = "";
+  if (reportOverlay) { reportOverlay.classList.add("show"); reportOverlay.setAttribute("aria-hidden", "false"); }
+}
+
+async function submitReport() {
+  if (!reportTargetPost) return;
+  const reason = reportReason ? reportReason.value : "";
+  const note = reportNote ? reportNote.value.trim() : "";
+  if (note.length > 300) { if (reportError) reportError.textContent = "Note must be 300 characters or fewer."; return; }
+  if (reportSend) reportSend.disabled = true;
+  if (reportError) reportError.textContent = "";
+  try {
+    const res = await apiFetch(`/api/posts/${encodeURIComponent(reportTargetPost.id)}/report`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason, note })
+    });
+    const data = await parseJsonSafe(res).catch(() => ({}));
+    if (!res.ok) { if (reportError) reportError.textContent = data.error || "Could not send report."; return; }
+    closeReportModal();
+    showToast("Report sent.");
+  } catch (_) {
+    if (reportError) reportError.textContent = "Could not send report.";
+  } finally {
+    if (reportSend) reportSend.disabled = false;
+  }
+}
+
+async function togglePinPost(post) {
+  if (!PINS_ON) return;
+  if (!currentRoomId) { showToast("Only room messages can be pinned."); return; }
+  if (!canPinInCurrentRoom()) { showToast("Only the room owner can pin messages."); return; }
+  const pinned = isPinned(post.id);
+  try {
+    const url = pinned
+      ? `/api/rooms/${encodeURIComponent(currentRoomId)}/pins/${encodeURIComponent(post.id)}`
+      : `/api/rooms/${encodeURIComponent(currentRoomId)}/pins`;
+    const res = await apiFetch(url, pinned ? { method: "DELETE" } : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ postId: post.id })
+    });
+    const data = await parseJsonSafe(res).catch(() => ({}));
+    if (!res.ok) { showToast(data.error || "Could not update pin."); return; }
+    await loadRoomPins();
+    showToast(pinned ? "Unpinned." : "Pinned.");
+  } catch (_) {
+    showToast("Could not update pin.");
+  }
+}
+
+function renderPinBanner() {
+  if (!pinBanner || !pinBannerText) return;
+  if (!PINS_ON || !currentRoomId || !pinnedPosts.length) {
+    pinBanner.classList.remove("show");
+    return;
+  }
+  const p = pinnedPosts[0];
+  const preview = (p.text || (p.files && p.files[0] && (p.files[0].original || "Attachment")) || "Message").slice(0, 80);
+  pinBannerText.textContent = `Pinned: ${preview}`;
+  pinBanner.dataset.postId = p.id;
+  pinBanner.classList.add("show");
+}
+
+async function loadRoomPins() {
+  pinnedPosts = [];
+  if (!PINS_ON || !currentRoomId) { renderPinBanner(); return; }
+  try {
+    const res = await apiFetch(`/api/rooms/${encodeURIComponent(currentRoomId)}/pins`);
+    if (!res.ok) { renderPinBanner(); return; }
+    const data = await parseJsonSafe(res).catch(() => ({}));
+    pinnedPosts = (Array.isArray(data.pins) ? data.pins : []).map(p => p.post || p).filter(Boolean);
+  } catch (_) { pinnedPosts = []; }
+  renderPinBanner();
+}
+
+function jumpToPinned() {
+  if (!pinnedPosts.length) return;
+  const id = pinBanner?.dataset?.postId || pinnedPosts[0].id;
+  const el = feed.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (el) {
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.add("menu-open");
+    setTimeout(() => el.classList.remove("menu-open"), 900);
+  } else {
+    showToast("Pinned message is older than the loaded feed. Scroll up to load it.");
+  }
+}
+
 async function reportPost(post) {
-  logEvent("message_reported", { post_id: post.id, room_id: post.roomId || null });
-  showToast("Report noted.");
+  openReportModal(post);
 }
 
 function postInfoText(post) {
@@ -953,11 +1154,12 @@ function buildMenu(post, section) {
   msgMenuItems.innerHTML = "";
   msgMenuItems.appendChild(menuItem("Reply", async () => setReplyTo(post), { icon: "reply" }));
   msgMenuItems.appendChild(menuItem("Copy", async () => copyPostText(post), { icon: "copy" }));
-  msgMenuItems.appendChild(menuItem("Forward", async () => {
-    await copyPostText(post);
-    showToast("Forward: paste into another chat.");
-  }, { icon: "forward" }));
-  // Pin: hidden when user cannot pin (no pin feature exists). Intentionally omitted.
+  if (FORWARD_ON) {
+    msgMenuItems.appendChild(menuItem("Forward", async () => openForwardModal(post), { icon: "forward" }));
+  }
+  if (canPinInCurrentRoom()) {
+    msgMenuItems.appendChild(menuItem(isPinned(post.id) ? "Unpin" : "Pin", async () => togglePinPost(post), { icon: "star" }));
+  }
   msgMenuItems.appendChild(menuItem("Star", async () => starPost(post), { icon: "star" }));
   msgMenuItems.appendChild(menuDivider());
   msgMenuItems.appendChild(menuItem("Select", async () => enterSelectMode(post), { icon: "select" }));
@@ -965,7 +1167,7 @@ function buildMenu(post, section) {
   if (postIsOwn(post)) {
     if (canEditPost(post)) msgMenuItems.appendChild(menuItem("Edit", async () => startEditPost(post, section), { icon: "edit" }));
     msgMenuItems.appendChild(menuItem("Info", async () => showPostInfo(post), { icon: "info" }));
-  } else {
+  } else if (REPORTS_ON) {
     msgMenuItems.appendChild(menuItem("Report", async () => reportPost(post), { icon: "report" }));
   }
   const canDeleteEveryone = canDeleteForEveryone(post);
@@ -1094,6 +1296,8 @@ document.addEventListener("click", (e) => {
 }, true);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (forwardOverlay && forwardOverlay.classList.contains("show")) { e.preventDefault(); closeForwardModal(); return; }
+    if (reportOverlay && reportOverlay.classList.contains("show")) { e.preventDefault(); closeReportModal(); return; }
     if (msgMenu && msgMenu.style.display !== "none") { e.preventDefault(); closeMsgMenu(); return; }
     if (selectMode) { exitSelectMode(); return; }
   }
@@ -1155,6 +1359,19 @@ function closeStarred() {
 if (starredBtn) starredBtn.addEventListener("click", openStarred);
 if (starredClose) starredClose.addEventListener("click", closeStarred);
 if (starredOverlay) starredOverlay.addEventListener("click", (e) => { if (e.target === starredOverlay) closeStarred(); });
+if (forwardClose) forwardClose.addEventListener("click", closeForwardModal);
+const forwardCancel = document.getElementById("forward-cancel");
+if (forwardCancel) forwardCancel.addEventListener("click", closeForwardModal);
+if (forwardOverlay) forwardOverlay.addEventListener("click", (e) => { if (e.target === forwardOverlay) closeForwardModal(); });
+if (forwardSend) forwardSend.addEventListener("click", () => { submitForward().catch(() => showToast("Could not forward message.")); });
+if (reportClose) reportClose.addEventListener("click", closeReportModal);
+if (reportOverlay) reportOverlay.addEventListener("click", (e) => { if (e.target === reportOverlay) closeReportModal(); });
+if (reportSend) reportSend.addEventListener("click", () => { submitReport().catch(() => {}); });
+if (pinBanner) {
+  pinBanner.addEventListener("click", (e) => { if (e.target && e.target.id === "pin-banner-btn") return; jumpToPinned(); });
+  pinBanner.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); jumpToPinned(); } });
+}
+if (pinBannerBtn) pinBannerBtn.addEventListener("click", (e) => { e.stopPropagation(); jumpToPinned(); });
 
 
 async function loadPosts() {
@@ -2095,6 +2312,8 @@ async function switchRoom(roomId) {
   currentRoomId = roomId;
   feedEpoch++;
   clearFeed();
+  pinnedPosts = [];
+  renderPinBanner();
   if (roomId) { const r = roomById(roomId); if (r) r.unread = 0; markRoomReadSoon(roomId, true); loadRoomReadState(roomId); }
   else { publicUnread = 0; if (typingStatus) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); } }
   renderRoomsBar();
@@ -2103,7 +2322,12 @@ async function switchRoom(roomId) {
   await renderPendingPosts();
   await syncFeed();
   await loadPosts();
-  if (roomId) applyReadReceipts(roomId);
+  if (roomId) {
+    applyReadReceipts(roomId);
+    loadRoomPins().catch(() => {});
+  } else {
+    renderPinBanner();
+  }
 }
 
 function openRoomsModal() {
@@ -2314,6 +2538,14 @@ async function handleRoomActivity(payload) {
     if (payload.roomId !== currentRoomId) return;
     const section = feed.querySelector(`[data-id="${payload.postId}"]`);
     if (section) { section.classList.add("erasing"); setTimeout(() => { section.remove(); rebuildDecorations(); syncEmptyState(); }, 230); }
+    if (PINS_ON && payload.postId) {
+      const before = pinnedPosts.length;
+      pinnedPosts = pinnedPosts.filter(p => p.id !== payload.postId);
+      if (pinnedPosts.length !== before) renderPinBanner();
+    }
+  } else if (payload.kind === "pinned" || payload.kind === "unpinned") {
+    if (payload.roomId !== currentRoomId) return;
+    if (PINS_ON) loadRoomPins().catch(() => {});
   } else if (payload.kind === "room-deleted") {
     dropRoom(payload.roomId, `${room.name} was deleted.`);
   } else if (payload.kind === "owner-changed" || payload.kind === "member-joined") {

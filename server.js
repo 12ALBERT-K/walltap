@@ -7,6 +7,7 @@ const { createClient } = require("@supabase/supabase-js");
 const { Pool }   = require("pg");
 const { hasVapid, getPublicKey, isAllowedEndpoint } = require("./lib/push");
 const notify = require("./lib/notify");
+const mod = require("./lib/moderation");
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -56,6 +57,11 @@ function flagEnabled(...names) {
 }
 const OUTBOX_ENABLED = flagEnabled("OUTBOX_ENABLED", "outbox");
 const MESSAGE_MENU_ENABLED = flagEnabled("message_menu", "MESSAGE_MENU_ENABLED");
+// Phase 2B feature flags (each capability can be disabled independently).
+const FORWARD_ENABLED = flagEnabled("forward", "FORWARD_ENABLED");
+const PINS_ENABLED = flagEnabled("pins", "PINS_ENABLED");
+const REPORTS_ENABLED = flagEnabled("reports", "REPORTS_ENABLED");
+const REPORT_AUTO_HIDE_THRESHOLD = mod.autoHideThreshold(process.env.REPORT_AUTO_HIDE_THRESHOLD);
 const SYNC_MAX_DAYS = 7;
 const SYNC_MAX_ITEMS = 200;
 const DB_SSL_REJECT_UNAUTHORIZED = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
@@ -204,6 +210,40 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS post_hidden_user_idx ON post_hidden(user_id, created_at DESC);
   ALTER TABLE post_hidden ENABLE ROW LEVEL SECURITY;
   REVOKE ALL ON public.post_hidden FROM anon, authenticated;
+
+  -- Phase 2B: forwarded posts keep a pointer to their source for the "Forwarded"
+  -- label. Files are copied to new Storage objects so deleting the source cannot
+  -- break a forward.
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS forwarded_from text;
+  CREATE INDEX IF NOT EXISTS posts_forwarded_from_idx ON posts(forwarded_from) WHERE forwarded_from IS NOT NULL;
+
+  -- Room pins: owner-only, at most 3 per room (enforced server-side).
+  CREATE TABLE IF NOT EXISTS room_pins (
+    room_id   uuid NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    post_id   text NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    pinned_by uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    pinned_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (room_id, post_id)
+  );
+  CREATE INDEX IF NOT EXISTS room_pins_room_idx ON room_pins(room_id, pinned_at DESC);
+  ALTER TABLE room_pins ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.room_pins FROM anon, authenticated;
+
+  -- Moderation reports: unique per (post, reporter) so duplicates are rejected.
+  -- Reporter identity is visible only to platform admins, never to the author.
+  CREATE TABLE IF NOT EXISTS post_reports (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    post_id     text NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    reporter_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    reason      text NOT NULL CHECK (reason IN ('spam','harassment','sexual_content','violence','other')),
+    note        text NOT NULL DEFAULT '' CHECK (char_length(note) <= 300),
+    status      text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','reviewed','dismissed','actioned')),
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (post_id, reporter_id)
+  );
+  CREATE INDEX IF NOT EXISTS post_reports_status_idx ON post_reports(status, created_at DESC);
+  ALTER TABLE post_reports ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.post_reports FROM anon, authenticated;
 
   -- Defense in depth for direct PostgREST readers: a post_files row is visible
   -- only when its post is public (room_id IS NULL) or the caller is a member of
@@ -553,7 +593,10 @@ app.get("/config.js", (req, res) => {
     `window.SUPABASE_ANON_KEY=${JSON.stringify(SUPABASE_ANON_KEY)};` +
     `window.OUTBOX_ENABLED=${JSON.stringify(OUTBOX_ENABLED)};` +
     `window.message_menu=${JSON.stringify(MESSAGE_MENU_ENABLED)};` +
-    `window.MESSAGE_MENU_ENABLED=${JSON.stringify(MESSAGE_MENU_ENABLED)};`
+    `window.MESSAGE_MENU_ENABLED=${JSON.stringify(MESSAGE_MENU_ENABLED)};` +
+    `window.forward=${JSON.stringify(FORWARD_ENABLED)};` +
+    `window.pins=${JSON.stringify(PINS_ENABLED)};` +
+    `window.reports=${JSON.stringify(REPORTS_ENABLED)};`
   );
 });
 
@@ -889,6 +932,31 @@ async function membershipOf(roomId, userId) {
   return { ...m, room };
 }
 
+async function isAdmin(userId) {
+  if (!userId) return false;
+  const { data } = await supabase.from("profiles").select("is_admin").eq("id", userId).maybeSingle();
+  return !!(data && data.is_admin);
+}
+
+// Content-free moderation notification to the room owner and platform admins.
+// Fire-and-forget: a push failure never fails the report request, and neither
+// message text, note text nor reporter identity is included.
+function notifyReportRecipients(recipientIds, roomId, roomName) {
+  if (!hasVapid() || !recipientIds.length) return;
+  for (const userId of new Set(recipientIds)) {
+    try {
+      notify.sendToUser(supabase, userId, {
+        title: "Walltap",
+        body: roomName ? `New report in ${roomName}` : "New report for review",
+        tag: "walltap-report",
+        type: "report",
+        url: roomId ? `/?n=report&room=${encodeURIComponent(roomId)}` : "/?n=report",
+        renotify: false
+      }).catch(() => {});
+    } catch (_) {}
+  }
+}
+
 async function moveFilesAway(postIds) {
   if (!postIds || !postIds.length) return;
   try {
@@ -962,6 +1030,7 @@ async function rowToPost(row, files = [], extras = {}) {
     roomId:    row.room_id || null,
     replyTo,
     editedAt:  row.edited_at || null,
+    forwarded: !!row.forwarded_from,
     timestamp: row.timestamp,
     reactions: (r && r.reactions) || [],
     myReactions: (r && r.myReactions) || [],
@@ -1281,8 +1350,9 @@ async function closeRoom(roomId) {
     await supabase.from("posts").update({ deleted_at: new Date().toISOString(), hidden_from_user: true }).in("id", ids);
     await moveFilesAway(ids);
   }
-  // Clean up memberships so deleted rooms don't count toward caps / linger.
+  // Clean up memberships and pins so deleted rooms don't count toward caps / linger.
   await supabase.from("room_members").delete().eq("room_id", roomId);
+  await supabase.from("room_pins").delete().eq("room_id", roomId);
   broadcast("room-activity", { roomId, kind: "room-deleted" });
 }
 
@@ -1635,6 +1705,7 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       roomId,
       replyTo: canSeeReply(replyTarget, roomId) ? { id: replyTarget.id, author: replyTarget.author, text: String(replyTarget.text || "").slice(0, 120) } : null,
       editedAt:  null,
+      forwarded: false,
       timestamp,
       reactions: [],
       myReactions: [],
@@ -1808,6 +1879,273 @@ app.post("/api/posts/:id/star", starLimiter, requireAuth, asyncHandler(async (re
 }));
 
 const hideLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
+
+function ensureForward(res) {
+  if (!FORWARD_ENABLED) { res.status(404).json({ error: "Not found." }); return false; }
+  return true;
+}
+function ensurePins(res) {
+  if (!PINS_ENABLED) { res.status(404).json({ error: "Not found." }); return false; }
+  return true;
+}
+function ensureReports(res) {
+  if (!REPORTS_ENABLED) { res.status(404).json({ error: "Not found." }); return false; }
+  return true;
+}
+
+async function copyPostFiles(sourcePostId, targetPostId) {
+  const { data: files, error } = await supabase.from("post_files").select("*").eq("post_id", sourcePostId);
+  if (error) throw error;
+  const rows = [];
+  for (const f of (files || [])) {
+    const ext = path.extname(f.file_name || "").toLowerCase();
+    const newName = crypto.randomUUID() + ext;
+    const { error: copyErr } = await supabase.storage.from(STORAGE_BUCKET).copy(f.file_name, newName);
+    if (copyErr) throw copyErr;
+    rows.push({
+      post_id: targetPostId,
+      file_name: newName,
+      file_original: f.file_original,
+      file_size: f.file_size,
+      file_mimetype: f.file_mimetype
+    });
+  }
+  if (rows.length) {
+    const { error: insErr } = await supabase.from("post_files").insert(rows);
+    if (insErr) throw insErr;
+  }
+  return rows.length;
+}
+
+async function countPendingReports(postId) {
+  const { count, error } = await supabase
+    .from("post_reports").select("id", { count: "exact", head: true })
+    .eq("post_id", postId).eq("status", "pending");
+  if (error) throw error;
+  return count || 0;
+}
+
+async function maybeAutoHideReportedPost(post) {
+  if (!REPORT_AUTO_HIDE_THRESHOLD) return false;
+  const pending = await countPendingReports(post.id);
+  if (!mod.shouldAutoHide(pending, REPORT_AUTO_HIDE_THRESHOLD)) return false;
+  if (post.deleted_at) return false;
+  const { error } = await supabase.from("posts")
+    .update({ deleted_at: new Date().toISOString(), hidden_from_user: true })
+    .eq("id", post.id).is("deleted_at", null);
+  if (error) {
+    console.error("auto-hide failed:", error.message);
+    return false;
+  }
+  await moveFilesAway([post.id]).catch(() => {});
+  await supabase.from("room_pins").delete().eq("post_id", post.id);
+  logEvent("message_auto_hidden", post.author_id || null, { id: post.id, room_id: post.room_id || null, reports: pending });
+  if (post.room_id) broadcast("room-activity", { roomId: post.room_id, postId: post.id, kind: "deleted" });
+  else broadcast("post-deleted", { id: post.id });
+  return true;
+}
+
+const forwardLimiter = rateLimit({ windowMs: 60 * 1000, max: 20 });
+app.post("/api/posts/:id/forward", forwardLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensureForward(res)) return;
+  const { id } = req.params;
+  const parsed = mod.validateForwardTargets((req.body || {}).targets);
+  if (typeof parsed === "string") return res.status(400).json({ error: parsed });
+  const targets = parsed.targets;
+
+  const found = await loadVisiblePostForUser(id, req.user.id);
+  if (found.error) return res.status(500).json({ error: "Failed to forward post." });
+  if (found.notFound) return res.status(404).json({ error: "Post not found." });
+  const source = found.row;
+
+  // Verify membership for every room target (public board is always allowed for an authed user).
+  const targetRooms = new Map();
+  for (const target of targets) {
+    if (target === null) continue;
+    const m = await membershipOf(target, req.user.id);
+    if (!m) return res.status(404).json({ error: "Destination not found." });
+    targetRooms.set(target, m.room);
+  }
+
+  const created = [];
+  const createdIds = [];
+  try {
+    for (const target of targets) {
+      const newId = crypto.randomUUID();
+      const timestamp = Date.now();
+      const { error: insErr } = await supabase.from("posts").insert({
+        id: newId,
+        text: source.text || "",
+        author: req.author,
+        author_id: req.user.id,
+        room_id: target,
+        reply_to: null,
+        forwarded_from: source.id,
+        timestamp
+      });
+      if (insErr) throw insErr;
+      createdIds.push(newId);
+
+      const fileCount = await copyPostFiles(source.id, newId);
+      const files = await fetchFilesByPost([newId]);
+      const post = await rowToPost({
+        ...source,
+        id: newId,
+        author: req.author,
+        author_id: req.user.id,
+        room_id: target,
+        reply_to: null,
+        forwarded_from: source.id,
+        edited_at: null,
+        timestamp
+      }, files.get(newId) || [], { reactions: new Map(), replies: new Map() });
+      created.push(post);
+
+      if (target) broadcast("room-activity", { roomId: target, postId: newId, kind: "created" });
+      else broadcast("post-created", post);
+      logEvent("message_forwarded", req.user.id, { source_post_id: source.id, target_room_id: target, file_count: fileCount });
+      // Best-effort notification; never fails the request.
+      const roomName = target ? (targetRooms.get(target) || {}).name || null : null;
+      notify.notifyNewPost(supabase, logEvent, post, req.author, { roomId: target, roomName }).catch(() => {});
+    }
+  } catch (err) {
+    console.error("forward failed:", err.message);
+    // Best-effort cleanup for posts created in this request.
+    if (createdIds.length) {
+      try {
+        const { data: fRows } = await supabase.from("post_files").select("file_name").in("post_id", createdIds);
+        const names = (fRows || []).map(f => f.file_name).filter(Boolean);
+        if (names.length) await supabase.storage.from(STORAGE_BUCKET).remove(names);
+        await supabase.from("post_files").delete().in("post_id", createdIds);
+        await supabase.from("posts").delete().in("id", createdIds);
+      } catch (_) {}
+    }
+    return res.status(500).json({ error: "Failed to forward message." });
+  }
+
+  res.status(201).json({ ok: true, count: created.length, posts: created });
+}));
+
+const pinLimiter = rateLimit({ windowMs: 60 * 1000, max: 40 });
+app.get("/api/rooms/:id/pins", getLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensurePins(res)) return;
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  const { data: pins, error } = await supabase
+    .from("room_pins").select("post_id, pinned_at, pinned_by")
+    .eq("room_id", req.params.id).order("pinned_at", { ascending: false }).limit(mod.MAX_PINNED_PER_ROOM);
+  if (error) return res.status(500).json({ error: "Failed to load pins." });
+  const ids = (pins || []).map(p => p.post_id);
+  if (!ids.length) return res.json({ pins: [] });
+  const { data: rows } = await supabase.from("posts").select("*").in("id", ids).eq("room_id", req.params.id).is("deleted_at", null);
+  const byId = new Map((rows || []).map(r => [r.id, r]));
+  const { data: hiddenRows } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).in("post_id", ids);
+  const hidden = new Set((hiddenRows || []).map(r => r.post_id));
+  const out = [];
+  for (const pin of (pins || [])) {
+    const row = byId.get(pin.post_id);
+    if (!row || hidden.has(row.id)) continue;
+    const files = await fetchFilesByPost([row.id]);
+    const reactions = await fetchReactionsByPost([row.id], req.user.id);
+    const replies = await fetchReplyTargets([row.reply_to]);
+    const post = await rowToPost(row, files.get(row.id) || [], { reactions, replies });
+    out.push({ post, pinnedAt: pin.pinned_at, pinnedBy: pin.pinned_by });
+  }
+  res.json({ pins: out });
+}));
+
+app.post("/api/rooms/:id/pins", pinLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensurePins(res)) return;
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  if (me.role !== "owner") return res.status(403).json({ error: "Only the room owner can do that." });
+  const postId = String((req.body || {}).postId || "");
+  if (!isUuid(postId)) return res.status(400).json({ error: "Invalid post." });
+
+  const found = await loadVisiblePostForUser(postId, req.user.id);
+  if (found.error) return res.status(500).json({ error: "Failed to pin post." });
+  if (found.notFound) return res.status(404).json({ error: "Post not found." });
+  if (found.row.room_id !== req.params.id) return res.status(404).json({ error: "Post not found." });
+
+  const { data: existing } = await supabase.from("room_pins").select("post_id").eq("room_id", req.params.id).eq("post_id", postId).maybeSingle();
+  if (existing) return res.json({ ok: true, pinned: true, postId });
+
+  const { count } = await supabase.from("room_pins").select("post_id", { count: "exact", head: true }).eq("room_id", req.params.id);
+  if ((count || 0) >= mod.MAX_PINNED_PER_ROOM) {
+    return res.status(409).json({ error: `Only ${mod.MAX_PINNED_PER_ROOM} messages can be pinned in a room.` });
+  }
+  const { error } = await supabase.from("room_pins").insert({ room_id: req.params.id, post_id: postId, pinned_by: req.user.id });
+  if (error) {
+    if (error.code === "23505") return res.json({ ok: true, pinned: true, postId });
+    return res.status(500).json({ error: "Failed to pin post." });
+  }
+  logEvent("message_pinned", req.user.id, { room_id: req.params.id, post_id: postId });
+  broadcast("room-activity", { roomId: req.params.id, postId, kind: "pinned" });
+  res.status(201).json({ ok: true, pinned: true, postId });
+}));
+
+app.delete("/api/rooms/:id/pins/:postId", pinLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensurePins(res)) return;
+  const me = await membershipOf(req.params.id, req.user.id);
+  if (!me) return res.status(404).json({ error: "Room not found." });
+  if (me.role !== "owner") return res.status(403).json({ error: "Only the room owner can do that." });
+  const postId = String(req.params.postId || "");
+  if (!isUuid(postId)) return res.status(404).json({ error: "Post not found." });
+  const { error } = await supabase.from("room_pins").delete().eq("room_id", req.params.id).eq("post_id", postId);
+  if (error) return res.status(500).json({ error: "Failed to unpin post." });
+  logEvent("message_unpinned", req.user.id, { room_id: req.params.id, post_id: postId });
+  broadcast("room-activity", { roomId: req.params.id, postId, kind: "unpinned" });
+  res.json({ ok: true, pinned: false, postId });
+}));
+
+const reportLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
+app.post("/api/posts/:id/report", reportLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!ensureReports(res)) return;
+  const { id } = req.params;
+  const parsed = mod.validateReportInput(req.body || {});
+  if (typeof parsed === "string") return res.status(400).json({ error: parsed });
+
+  const found = await loadVisiblePostForUser(id, req.user.id);
+  if (found.error) return res.status(500).json({ error: "Failed to report post." });
+  if (found.notFound) return res.status(404).json({ error: "Post not found." });
+  const row = found.row;
+  if (row.author_id === req.user.id) return res.status(403).json({ error: "You cannot report your own message." });
+
+  const { error: insErr } = await supabase.from("post_reports").insert({
+    post_id: id,
+    reporter_id: req.user.id,
+    reason: parsed.reason,
+    note: parsed.note
+  });
+  if (insErr) {
+    if (insErr.code === "23505") return res.status(409).json({ error: "You have already reported this message." });
+    return res.status(500).json({ error: "Failed to report post." });
+  }
+
+  logEvent("message_reported", req.user.id, { post_id: id, room_id: row.room_id || null, reason: parsed.reason });
+
+  // Optional auto-hide (pending review). Never fails the report response.
+  try { await maybeAutoHideReportedPost(row); } catch (e) { console.error("auto-hide check failed:", e.message); }
+
+  // Content-free notification: room owner + platform admins, or admins for public board.
+  try {
+    const recipients = [];
+    if (row.room_id) {
+      const { data: owner } = await supabase.from("room_members").select("user_id").eq("room_id", row.room_id).eq("role", "owner").maybeSingle();
+      if (owner && owner.user_id) recipients.push(owner.user_id);
+      const { data: room } = await supabase.from("rooms").select("name").eq("id", row.room_id).maybeSingle();
+      const { data: admins } = await supabase.from("profiles").select("id").eq("is_admin", true);
+      for (const a of (admins || [])) recipients.push(a.id);
+      notifyReportRecipients(recipients.filter(uid => uid !== req.user.id), row.room_id, room ? room.name : null);
+    } else {
+      const { data: admins } = await supabase.from("profiles").select("id").eq("is_admin", true);
+      notifyReportRecipients((admins || []).map(a => a.id).filter(uid => uid !== req.user.id), null, null);
+    }
+  } catch (e) { console.error("report notify failed:", e.message); }
+
+  res.status(201).json({ ok: true });
+}));
+
 app.post("/api/posts/:id/hide", hideLimiter, requireAuth, asyncHandler(async (req, res) => {
   if (!ensureMessageMenu(res)) return;
   const { id } = req.params;
@@ -1867,6 +2205,7 @@ app.delete("/api/posts/:id", requireAuth, asyncHandler(async (req, res) => {
   if (softErr) return res.status(500).json({ error: "Failed to delete post." });
 
   await moveFilesAway([id]);
+  await supabase.from("room_pins").delete().eq("post_id", id);
 
   logEvent("message_deleted", req.user.id, { id, author: row.author, room_id: row.room_id || null });
   if (row.room_id) broadcast("room-activity", { roomId: row.room_id, postId: id, kind: "deleted" });

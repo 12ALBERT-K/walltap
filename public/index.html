@@ -1148,6 +1148,29 @@
     .msg-menu-label { flex:1; }
     .msg-menu-divider { height:1px; background:var(--border); margin:4px 2px; }
     .post.menu-open .bubble { outline:2px solid rgba(42,161,152,.45); outline-offset:1px; }
+    .forwarded-label { display:block; font-size:.7rem; color:var(--text-sub); margin-bottom:4px; opacity:.9; }
+    .pin-banner { display:none; align-items:center; gap:8px; width:100%; max-width:var(--col); margin:8px auto 0; padding:8px 12px; background:var(--base02); border:1px solid var(--border); border-radius:12px; cursor:pointer; }
+    .pin-banner.show { display:flex; }
+    .pin-banner-icon { color:var(--cyan); font-size:.9rem; }
+    .pin-banner-text { flex:1; min-width:0; font-size:.82rem; color:var(--text-sub); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .pin-banner-btn { min-height:36px; border:1px solid var(--border); background:transparent; color:var(--text-main); border-radius:8px; padding:4px 10px; font:inherit; cursor:pointer; }
+    .forward-overlay,.report-overlay { position:fixed; inset:0; display:none; align-items:center; justify-content:center; padding:16px; background:rgba(0,0,0,.45); z-index:1300; }
+    .forward-overlay.show,.report-overlay.show { display:flex; }
+    .forward-card,.report-card { width:min(420px, 100%); background:var(--base02); border:1px solid var(--border); border-radius:16px; padding:16px; box-shadow:0 16px 40px rgba(0,0,0,.35); }
+    .forward-card h3,.report-card h3 { margin:0 0 6px; font-size:1rem; }
+    .forward-sub,.report-sub { margin:0 0 12px; color:var(--text-sub); font-size:.85rem; line-height:1.4; }
+    .forward-list { display:flex; flex-direction:column; gap:8px; max-height:260px; overflow:auto; margin-bottom:10px; }
+    .forward-option { display:flex; align-items:center; gap:10px; min-height:44px; padding:8px 10px; border:1px solid var(--border); border-radius:10px; cursor:pointer; }
+    .forward-option input { width:18px; height:18px; }
+    .forward-warn { display:none; margin:0 0 10px; color:#f0b36a; font-size:.82rem; line-height:1.35; }
+    .forward-warn.show { display:block; }
+    .forward-actions,.report-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; }
+    .forward-actions button,.report-actions button { min-height:44px; border:1px solid var(--border); background:transparent; color:var(--text-main); border-radius:10px; padding:8px 14px; font:inherit; cursor:pointer; }
+    .forward-actions .primary,.report-actions .primary { background:var(--cyan); color:#062426; border-color:var(--cyan); font-weight:600; }
+    .report-card label { display:block; font-size:.82rem; color:var(--text-sub); margin:10px 0 6px; }
+    .report-card select,.report-card textarea { width:100%; border:1px solid var(--border); background:var(--base03); color:var(--text-main); border-radius:10px; padding:10px 12px; font:inherit; }
+    .report-card textarea { min-height:90px; resize:vertical; }
+    .report-error { min-height:1.2em; margin-top:8px; color:#ff8b87; font-size:.82rem; }
     .post.select-mode { padding-left:34px; position:relative; }
     .post-select { position:absolute; left:6px; top:18px; width:20px; height:20px; display:none; }
     .selecting .post-select { display:block; }
@@ -1219,6 +1242,11 @@
   </div>
   <div id="feed-more" hidden>
     <button type="button" id="load-older-btn">Load older posts</button>
+  </div>
+  <div id="pin-banner" class="pin-banner" role="button" tabindex="0" aria-label="Jump to pinned message">
+    <span class="pin-banner-icon" aria-hidden="true">📌</span>
+    <span id="pin-banner-text" class="pin-banner-text">Pinned message</span>
+    <button type="button" id="pin-banner-btn" class="pin-banner-btn">View</button>
   </div>
   <main id="feed">
     <div id="feed-empty">
@@ -1506,6 +1534,41 @@
     </div>
   </div>
 </div>
+<div id="forward-overlay" class="forward-overlay" aria-hidden="true">
+  <div class="forward-card" role="dialog" aria-modal="true" aria-label="Forward message">
+    <h3>Forward message</h3>
+    <p class="forward-sub">Choose up to 5 destinations. The message and attachments are copied.</p>
+    <div id="forward-list" class="forward-list"></div>
+    <p id="forward-warn" class="forward-warn">This message is from a private room. Forwarding copies it to the destinations you choose.</p>
+    <div class="forward-actions">
+      <button type="button" id="forward-cancel">Cancel</button>
+      <button type="button" id="forward-send" class="primary">Forward</button>
+    </div>
+  </div>
+</div>
+
+<div id="report-overlay" class="report-overlay" aria-hidden="true">
+  <div class="report-card" role="dialog" aria-modal="true" aria-label="Report message">
+    <h3>Report message</h3>
+    <p class="report-sub">Reports are reviewed by moderators. The author will not see who reported it.</p>
+    <label for="report-reason">Reason</label>
+    <select id="report-reason">
+      <option value="spam">Spam</option>
+      <option value="harassment">Harassment or abuse</option>
+      <option value="sexual_content">Sexual content</option>
+      <option value="violence">Violence</option>
+      <option value="other">Other</option>
+    </select>
+    <label for="report-note">Note (optional)</label>
+    <textarea id="report-note" maxlength="300" placeholder="Add a short note (optional)"></textarea>
+    <div id="report-error" class="report-error"></div>
+    <div class="report-actions">
+      <button type="button" id="report-close">Cancel</button>
+      <button type="button" id="report-send" class="primary">Send report</button>
+    </div>
+  </div>
+</div>
+
 <!-- Toast notification for errors -->
 <div id="msg-menu" class="msg-menu" role="menu" aria-hidden="true" style="display:none;">
   <div id="msg-menu-reactions" class="msg-menu-reactions" aria-label="Quick reactions"></div>

@@ -1,4 +1,4 @@
-services:
+﻿services:
   - type: web
     name: walltap
     runtime: node
@@ -8,14 +8,14 @@ services:
     envVars:
       - key: NODE_VERSION
         value: 20
-      # Supabase project settings (Project Settings → API)
+      # Supabase project settings (Project Settings â†’ API)
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_ANON_KEY
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
-      # Supabase Postgres connection string (Project Settings → Database → Connection pooling)
+      # Supabase Postgres connection string (Project Settings â†’ Database â†’ Connection pooling)
       - key: DATABASE_URL
         sync: false
       # Optional upload limits
@@ -30,6 +30,14 @@ services:
         value: "1"
       - key: message_menu
         value: "1"
+      - key: forward
+        value: "1"
+      - key: pins
+        value: "1"
+      - key: reports
+        value: "1"
+      - key: REPORT_AUTO_HIDE_THRESHOLD
+        value: "0"
       # Optional TURN relay for calls. Set these in the Render dashboard
       # (sync:false keeps secrets out of git).
       - key: TURN_URLS

@@ -473,6 +473,95 @@ async function main() {
         check(r.status === 204, `room owner can delete member's post -> 204 (got ${r.status})`);
       }
     }
+
+    console.log("\nForward / Pin / Report (Phase 2B)");
+    // Forward: member can forward room post to public board and own-room targets; file survives source delete.
+    const fwdFd = new FormData();
+    fwdFd.append("text", "forward me " + STAMP);
+    fwdFd.append("room", room.room.id);
+    fwdFd.append("files", new Blob(["forward survives"], { type: "text/plain" }), "fwd.txt");
+    r = await fetch(`${BASE}/api/posts`, { method: "POST", headers: auth(A), body: fwdFd });
+    const fwdSrc = await r.json().catch(() => ({}));
+    check(r.status === 201 && !!fwdSrc.id, `forward source created (got ${r.status})`);
+    if (fwdSrc.id) {
+      r = await fetch(`${BASE}/api/posts/${fwdSrc.id}/forward`, { method:"POST", headers:{...auth(C), "Content-Type":"application/json"}, body: JSON.stringify({ targets:[null] }) });
+      check(r.status === 404, `non-member cannot forward room post -> 404 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${fwdSrc.id}/forward`, { method:"POST", headers:{...auth(A), "Content-Type":"application/json"}, body: JSON.stringify({ targets:["00000000-0000-4000-8000-000000000000"] }) });
+      check(r.status === 404, `forward to foreign room -> 404 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${fwdSrc.id}/forward`, { method:"POST", headers:{...auth(A), "Content-Type":"application/json"}, body: JSON.stringify({ targets:[] }) });
+      check(r.status === 400, `forward requires destination -> 400 (got ${r.status})`);
+
+      r = await fetch(`${BASE}/api/posts/${fwdSrc.id}/forward`, { method:"POST", headers:{...auth(A), "Content-Type":"application/json"}, body: JSON.stringify({ targets:[null, room.room.id] }) });
+      const fwdRes = await r.json().catch(() => ({}));
+      check(r.status === 201 && fwdRes.count === 2 && Array.isArray(fwdRes.posts), `forward to public + room -> 201 (got ${r.status})`);
+      const fwdPublic = (fwdRes.posts || []).find(p => p.roomId === null);
+      const fwdRoom = (fwdRes.posts || []).find(p => p.roomId === room.room.id);
+      check(!!fwdPublic && !!fwdRoom, "forward returned one public and one room copy");
+      check((fwdPublic?.files || []).length === 1 && fwdPublic.forwarded === true, "forwarded copy is marked forwarded and keeps attachment");
+      // Original can be deleted without breaking the forwarded copy.
+      r = await fetch(`${BASE}/api/posts/${fwdSrc.id}`, { method:"DELETE", headers: auth(A) });
+      check(r.status === 204, `original forward source deleted -> 204 (got ${r.status})`);
+      if (fwdPublic?.files?.[0]?.url) {
+        r = await fetch(fwdPublic.files[0].url);
+        const body = await r.text().catch(() => "");
+        check(r.status === 200 && body === "forward survives", "forwarded file survives deletion of original");
+      }
+      // Forwarded post can itself be forwarded (copy) by an allowed member.
+      if (fwdRoom?.id) {
+        r = await fetch(`${BASE}/api/posts/${fwdRoom.id}/forward`, { method:"POST", headers:{...auth(B), "Content-Type":"application/json"}, body: JSON.stringify({ targets:[null] }) });
+        check(r.status === 201, `member can forward room copy to public (got ${r.status})`);
+      }
+    }
+
+    // Pins: owner-only, room-only, max 3, content-free via membership checks.
+    const pinA = await (await fetch(`${BASE}/api/posts`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ text:"pin A "+STAMP, room: room.room.id }) })).json().catch(()=>({}));
+    const pinB = await (await fetch(`${BASE}/api/posts`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ text:"pin B "+STAMP, room: room.room.id }) })).json().catch(()=>({}));
+    const pinC = await (await fetch(`${BASE}/api/posts`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ text:"pin C "+STAMP, room: room.room.id }) })).json().catch(()=>({}));
+    const pinD = await (await fetch(`${BASE}/api/posts`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ text:"pin D "+STAMP, room: room.room.id }) })).json().catch(()=>({}));
+    check(!!pinA.id && !!pinB.id && !!pinC.id && !!pinD.id, "pin targets created");
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins`, { method:"POST", headers:{...auth(C),"Content-Type":"application/json"}, body: JSON.stringify({ postId: pinA.id }) });
+    check(r.status === 404, `non-member cannot pin -> 404 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ postId: pinA.id }) });
+    check(r.status === 403, `non-owner member cannot pin -> 403 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ postId: pinA.id }) });
+    check(r.status === 201 || r.status === 200, `owner can pin -> 201/200 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ postId: pinB.id }) });
+    check(r.status === 201 || r.status === 200, `owner can pin second -> 201/200 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ postId: pinC.id }) });
+    check(r.status === 201 || r.status === 200, `owner can pin third -> 201/200 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ postId: pinD.id }) });
+    check(r.status === 409, `fourth pin rejected at cap -> 409 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins`, { headers: auth(B) });
+    const pinsList = await r.json().catch(()=>({}));
+    check(r.status === 200 && Array.isArray(pinsList.pins) && pinsList.pins.length === 3, `member can list pins (got ${r.status}, count ${(pinsList.pins||[]).length})`);
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins/${encodeURIComponent(pinA.id)}`, { method:"DELETE", headers:{...auth(B)} });
+    check(r.status === 403, `non-owner cannot unpin -> 403 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins/${encodeURIComponent(pinA.id)}`, { method:"DELETE", headers:{...auth(A)} });
+    check(r.status === 200, `owner can unpin -> 200 (got ${r.status})`);
+
+    // Public board cannot be pinned via room-pins endpoint (no room) and message is not in that room.
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/pins`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ postId: post.id }) });
+    check(r.status === 404, `cannot pin a public-board post into a room -> 404 (got ${r.status})`);
+
+    // Reports: member can report, duplicate rejected, cannot report own, outsider cannot report.
+    const reportFd = new FormData();
+    reportFd.append("text", "report me " + STAMP);
+    reportFd.append("room", room.room.id);
+    r = await fetch(`${BASE}/api/posts`, { method:"POST", headers: auth(B), body: reportFd });
+    const reportPost = await r.json().catch(()=>({}));
+    check(r.status === 201 && !!reportPost.id, `report target created (got ${r.status})`);
+    if (reportPost.id) {
+      r = await fetch(`${BASE}/api/posts/${reportPost.id}/report`, { method:"POST", headers:{...auth(C),"Content-Type":"application/json"}, body: JSON.stringify({ reason:"spam", note:"x" }) });
+      check(r.status === 404, `outsider cannot report room post -> 404 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${reportPost.id}/report`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ reason:"spam", note:"" }) });
+      check(r.status === 403, `cannot report own message -> 403 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${reportPost.id}/report`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ reason:"spam", note:"looks wrong" }) });
+      check(r.status === 201, `report accepted -> 201 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${reportPost.id}/report`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ reason:"spam", note:"again" }) });
+      check(r.status === 409, `duplicate report rejected -> 409 (got ${r.status})`);
+      r = await fetch(`${BASE}/api/posts/${reportPost.id}/report`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ reason:"bad_reason" }) });
+      check(r.status === 400, `invalid report reason -> 400 (got ${r.status})`);
+    }
   }
 
   console.log("\nMessage menu (Phase 2A)");

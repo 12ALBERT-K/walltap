@@ -26,6 +26,8 @@ async function stubApp(page, { posts = [], flag = "window.message_menu=true;" } 
   await page.route('**/api/posts/*/star', route => route.fulfill({ json: { id: posts[0].id, starred: true } }));
   await page.route('**/api/posts/*/hide', route => route.fulfill({ json: { id: posts[0].id, hidden: true } }));
   await page.route('**/api/posts/*/info', route => route.fulfill({ json: { id: posts[0].id, authorId: 'u1', timestamp: Date.now(), editedAt: null, roomId: null, readCount: 0 } }));
+  await page.route('**/api/posts/*/report', route => route.fulfill({ json: { ok: true } }));
+  await page.route('**/api/posts/*/forward', route => route.fulfill({ json: { ok: true, count: 1 } }));
   await page.route('**/api/posts/*/reactions', route => route.fulfill({ json: { postId: posts[0].id, reactions: [{ emoji: '👍', count: 1 }], myReactions: ['👍'], reacted: true } }));
   await page.route('**/api/rooms**', route => route.fulfill({ json: { rooms: [] } }));
   await page.route('**/api/ice-servers', route => route.fulfill({ json: { iceServers: [] } }));

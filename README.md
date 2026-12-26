@@ -105,6 +105,10 @@ Schema is applied to your Supabase project automatically on boot
 | `SIGNED_URL_TTL_SECONDS` | default 604800 |
 | `OUTBOX_ENABLED` | default `1`; `0` disables the offline outbox and `/api/posts/sync` |
 | `message_menu` | default `1`; `0` disables the Phase 2A message action menu and its endpoints (`MESSAGE_MENU_ENABLED` is accepted as an alias) |
+| `forward` | default `1`; `0` disables forwarding and hides the Forward action |
+| `pins` | default `1`; `0` disables room pins and hides the Pin action |
+| `reports` | default `1`; `0` disables message reports and hides the Report action |
+| `REPORT_AUTO_HIDE_THRESHOLD` | default `0` (off); when `N>0`, a post is auto-hidden after `N` distinct pending reports |
 
 After first boot, confirm the log shows `Schema → ensured` and
 `bucket "uploads" ready (private)`, then create your admin account with
@@ -356,3 +360,29 @@ Manual steps:
   idempotent schema boot on deploy/startup (no manual SQL needed).
 - Push requires HTTPS and a supported browser; iOS web push requires the app to be
   added to Home Screen.
+## Forward, Pin, Report (Phase 2B)
+
+Enabled by default behind `forward`, `pins`, and `reports` (also exposed to the
+browser at `/config.js`); set a flag to `0` to hide that action and return `404`
+from its endpoints.
+
+- **Forward:** the picker lists only the public board plus rooms the signed-in
+  user belongs to (max 5 targets per action). The server verifies membership of
+  the source and every target, rejects non-members/foreign rooms, and copies the
+  text and attachments server-side to new Storage object names so deleting the
+  original never breaks the forward. Forwarded copies carry a `Forwarded` label.
+  Forwarding out of a private room shows a clear confirmation warning. Hidden,
+  deleted, and unauthorized posts cannot be forwarded. Rate-limited.
+- **Pin:** rooms only; owners can pin up to 3 messages per room. Pins live in
+  `room_pins(room_id, post_id, pinned_by, pinned_at)` (RLS on, revoked from
+  `anon`/`authenticated`). A banner at the top of the room scrolls to the pinned
+  message. Pin/unpin broadcasts a content-free `room-activity` signal; the Pin
+  action is hidden on the public board and for non-owners.
+- **Report:** modal reasons are spam, harassment or abuse, sexual content,
+  violence, or other, plus an optional note up to 300 characters.
+  `post_reports(id, post_id, reporter_id, reason, note, status, created_at)`
+  enforces unique `(post_id, reporter_id)`; duplicate reports are rejected. Users
+  cannot report their own messages. The reporter is never revealed to the author.
+  Room reports notify the room owner and platform admins; public-board reports go
+  to the admin queue. Optional `REPORT_AUTO_HIDE_THRESHOLD=N` auto-hides a post
+  after N distinct pending reports. Rate-limited.
