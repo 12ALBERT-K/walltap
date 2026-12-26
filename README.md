@@ -108,6 +108,9 @@ Schema is applied to your Supabase project automatically on boot
 | `forward` | default `1`; `0` disables forwarding and hides the Forward action |
 | `pins` | default `1`; `0` disables room pins and hides the Pin action |
 | `reports` | default `1`; `0` disables message reports and hides the Report action |
+| `typing` | default `1`; `0` disables typing indicators and `/api/rooms/:id/typing` |
+| `receipts` | default `1`; `0` disables read receipts (the read marker is still recorded) |
+| `voice_notes` | default `1`; `0` hides the recorder and inline playback speed control |
 | `REPORT_AUTO_HIDE_THRESHOLD` | default `0` (off); when `N>0`, a post is auto-hidden after `N` distinct pending reports |
 
 After first boot, confirm the log shows `Schema → ensured` and
@@ -217,6 +220,9 @@ STARTUP_RETRY_MS=5000            # schema/storage retry backoff
 STARTUP_RETRY_MAX_MS=60000
 OUTBOX_ENABLED=1                 # 0 disables offline outbox + /api/posts/sync
 MESSAGE_MENU_ENABLED=1           # 0 disables Phase 2A message action menu
+typing=1                         # 0 disables typing indicators
+receipts=1                       # 0 disables read receipts
+voice_notes=1                    # 0 disables voice notes
 
 # TURN relay for calls (optional; STUN-only without it)
 TURN_URLS=turn:turn.example.com:3478?transport=udp
@@ -386,3 +392,37 @@ from its endpoints.
   Room reports notify the room owner and platform admins; public-board reports go
   to the admin queue. Optional `REPORT_AUTO_HIDE_THRESHOLD=N` auto-hides a post
   after N distinct pending reports. Rate-limited.
+
+## Typing, Read Receipts, Voice Notes, Mute, Last Seen (Phase 2C)
+
+Enabled by default behind `typing`, `receipts`, and `voice_notes` (exposed at
+`/config.js`); a flag set to `0` hides the UI and returns `404` from its
+endpoints.
+
+- **Typing:** `POST /api/rooms/:id/typing` is throttled (`lastTyping` pruned in
+  memory), membership-checked (non-members get `404`), and broadcasts a
+  content-free `room-activity` signal only when another room member is online.
+  The client shows named typing status (`Alice is typing...`) for 3 seconds.
+- **Read receipts:** `POST /api/rooms/:id/read` always updates the member's own
+  `last_read_at` (unread counts still work), and broadcasts a content-free
+  `{kind:'read', upTo, userId}` signal only when receipts are enabled and
+  neither member opted out. The sender double-checks `upTo >= timestamp` before
+  showing double ticks. The `read_receipts` notification preference disables
+  receipts in both directions.
+- **Voice notes:** hold or tap the mic to record (live waveform, up to 2
+  minutes), slide left or press Cancel to discard, preview/play before sending.
+  Sending attaches the recording through the normal composer/outbox path, so it
+  works offline. Inline playback offers `1x`/`1.5x`/`2x` speed.
+- **Room mute:** `room_members.muted_until` (`null`, finite future, or the
+  "always" sentinel) set via `POST /api/rooms/:id/mute` with
+  `8h`, `1w`, `always`, or `{muted:false}`. Muted rooms produce no message push,
+  no unread badge count, and no notification sound; mentions still break through
+  when the `mentions` preference is enabled. Non-members get `404`.
+- **Last seen:** `GET /api/rooms/:id/members` returns coarse values only
+  (`"today"`, `"yesterday"`, `"earlier"`) from
+  `notification_prefs.last_seen_at`, and only when both members keep
+  `last_seen_visible` enabled. The `read_receipts` and `last_seen_visible`
+  preferences are mutually enforced server-side and in the client.
+
+Schema additions use `ADD COLUMN IF NOT EXISTS`; `notification_prefs` and
+`push_subscriptions` have RLS enabled and `REVOKE ALL ... FROM anon, authenticated`.

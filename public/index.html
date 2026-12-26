@@ -427,11 +427,31 @@
       background: #000;
     }
 
+    .post-audio-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      margin-bottom: 0.35rem;
+      max-width: 100%;
+    }
     .post-audio {
       width: 100%;
-      max-width: 280px;
+      max-width: 260px;
       height: 38px;
-      margin-bottom: 0.35rem;
+    }
+    .audio-speed-btn {
+      flex: 0 0 auto;
+      min-width: 38px;
+      min-height: 32px;
+      padding: 0 0.4rem;
+      font: inherit;
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--base1);
+      background: rgba(255,255,255,0.08);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
     }
 
     .post-file {
@@ -600,6 +620,82 @@
       text-align: right;
     }
     .rec-label { opacity: 0.85; }
+    .rec-waveform {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      height: 18px;
+    }
+    .rec-waveform span {
+      display: block;
+      width: 3px;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--cyan);
+      transition: height 80ms linear;
+    }
+    .rec-cancel {
+      min-height: 30px;
+      padding: 0 0.6rem;
+      font: inherit;
+      font-size: 0.75rem;
+      color: #fff;
+      background: rgba(220,50,47,0.25);
+      border: 1px solid var(--red);
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    #voice-preview {
+      position: fixed;
+      left: 50%;
+      bottom: calc(var(--tray-h) + 3.8rem);
+      transform: translateX(-50%);
+      display: none;
+      flex-direction: column;
+      gap: 0.5rem;
+      width: min(92vw, 340px);
+      padding: 0.8rem;
+      background: var(--base02);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 6px 24px rgba(0,0,0,0.35);
+      z-index: 96;
+    }
+    #voice-preview.show { display: flex; }
+    #voice-preview audio { width: 100%; height: 38px; }
+    .voice-preview-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      font-size: 0.8rem;
+    }
+    .voice-preview-actions { display: flex; gap: 0.4rem; }
+    .voice-preview-actions button {
+      min-height: 36px;
+      padding: 0 0.8rem;
+      font: inherit;
+      font-size: 0.8rem;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    #voice-send { color: #fff; background: var(--cyan); border: 1px solid var(--cyan); }
+    #voice-discard { color: var(--base1); background: transparent; border: 1px solid var(--border); }
+    .room-chip.muted:not(.active) { opacity: 0.72; border-style: dashed; }
+    .room-member-meta { display: flex; flex-direction: column; gap: 0.1rem; }
+    .room-member-lastseen { font-size: 0.7rem; opacity: 0.65; }
+    .room-mute-row { margin: 10px 0; }
+    .room-mute-row select {
+      margin-top: 4px;
+      min-height: 36px;
+      font: inherit;
+      font-size: 0.82rem;
+      color: var(--base1);
+      background: var(--base02);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0 0.5rem;
+    }
 
     /* -- ATTACHMENT PREVIEW ---------------------------------- */
     #attach-preview {
@@ -1306,7 +1402,21 @@
 <div id="rec-status" aria-live="polite">
   <span class="rec-dot"></span>
   <span class="rec-time" id="rec-time">0:00</span>
-  <span class="rec-label">Recording — tap to stop</span>
+  <div class="rec-waveform" id="rec-waveform" aria-hidden="true"></div>
+  <span class="rec-label">Hold or tap to stop, slide left to cancel</span>
+  <button type="button" class="rec-cancel" id="rec-cancel-btn" aria-label="Cancel recording">Cancel</button>
+</div>
+
+<!-- Preview a recorded voice note before sending it -->
+<div id="voice-preview" role="dialog" aria-label="Voice note preview">
+  <audio id="voice-preview-audio" controls></audio>
+  <div class="voice-preview-row">
+    <span id="voice-preview-duration">Voice note</span>
+    <div class="voice-preview-actions">
+      <button type="button" id="voice-discard">Discard</button>
+      <button type="button" id="voice-send">Send</button>
+    </div>
+  </div>
 </div>
 
 <!-- Attachment preview — files ready to send with the next post -->
@@ -1454,6 +1564,16 @@
     </div>
     <div class="notify-quiet-label" style="margin-top:12px;">Members</div>
     <div id="roominfo-members" class="room-members"></div>
+    <div class="notify-quiet-label room-mute-row">
+      Mute this room
+      <select id="roominfo-mute" aria-label="Mute this room">
+        <option value="off">Not muted</option>
+        <option value="until" hidden>Muted until…</option>
+        <option value="8h">8 hours</option>
+        <option value="1w">1 week</option>
+        <option value="always">Always</option>
+      </select>
+    </div>
     <div class="notify-modal-actions">
       <button id="roominfo-rotate" class="notify-secondary" type="button" style="display:none;">New invite code</button>
       <button id="roominfo-leave" class="notify-secondary" type="button">Leave room</button>
@@ -1485,6 +1605,8 @@
     <label class="notify-row"><span>Mentions (@you)</span><input type="checkbox" id="pref-mentions"></label>
     <label class="notify-row"><span>Incoming calls</span><input type="checkbox" id="pref-calls"></label>
     <label class="notify-row"><span>Daily digest</span><input type="checkbox" id="pref-digest"></label>
+    <label class="notify-row"><span>Read receipts</span><input type="checkbox" id="pref-read-receipts"></label>
+    <label class="notify-row"><span>Show my last seen</span><input type="checkbox" id="pref-last-seen"></label>
     <div class="notify-quiet">
       <div class="notify-quiet-label">Quiet hours</div>
       <div class="notify-quiet-controls">

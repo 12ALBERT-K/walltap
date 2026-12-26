@@ -86,6 +86,13 @@ const attachPrev  = document.getElementById("attach-preview");
 const dropOverlay = document.getElementById("drop-overlay");
 const recStatus   = document.getElementById("rec-status");
 const recTime     = document.getElementById("rec-time");
+const recWaveform = document.getElementById("rec-waveform");
+const recCancelBtn = document.getElementById("rec-cancel-btn");
+const voicePreview = document.getElementById("voice-preview");
+const voicePreviewAudio = document.getElementById("voice-preview-audio");
+const voicePreviewDuration = document.getElementById("voice-preview-duration");
+const voiceSend = document.getElementById("voice-send");
+const voiceDiscard = document.getElementById("voice-discard");
 
 const notifyBtn        = document.getElementById("notify-btn");
 const notifyBadge      = document.getElementById("notify-badge");
@@ -98,6 +105,8 @@ const prefMessages     = document.getElementById("pref-messages");
 const prefMentions     = document.getElementById("pref-mentions");
 const prefCalls        = document.getElementById("pref-calls");
 const prefDigest       = document.getElementById("pref-digest");
+const prefReadReceipts = document.getElementById("pref-read-receipts");
+const prefLastSeen    = document.getElementById("pref-last-seen");
 const prefQuietStart   = document.getElementById("pref-quiet-start");
 const prefQuietEnd     = document.getElementById("pref-quiet-end");
 const notifyOptin      = document.getElementById("notify-optin");
@@ -129,6 +138,7 @@ const roomInfoLeave = document.getElementById("roominfo-leave");
 const roomInfoDelete = document.getElementById("roominfo-delete");
 const roomInfoError = document.getElementById("roominfo-error");
 const roomInfoClose = document.getElementById("roominfo-close");
+const roomInfoMute = document.getElementById("roominfo-mute");
 const forwardOverlay = document.getElementById("forward-overlay");
 const forwardList = document.getElementById("forward-list");
 const forwardWarn = document.getElementById("forward-warn");
@@ -172,7 +182,7 @@ let attachments = [];
 
 // Notifications state
 let unreadCount = 0;
-let notifPrefs = { messages:true, mentions:true, calls:true, digest:true, quiet_start:null, quiet_end:null, tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
+let notifPrefs = { messages:true, mentions:true, calls:true, digest:true, quiet_start:null, quiet_end:null, read_receipts:true, last_seen_visible:true, tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
 let pushSubscription = null;
 let deferredInstallPrompt = null;
 let firstPostSentThisSession = false;
@@ -185,14 +195,30 @@ let feedEpoch = 0;
 let roomInfoOpen = false;
 let lastReadPing = 0;
 let roomReadState = {}; // roomId -> { userId: lastReadAtMs }
+let roomMembersState = {}; // roomId -> [{userId,name,lastSeen,...}]
+function isRoomMuted(roomId){
+  const r = roomById(roomId); if(!r) return false;
+  if(!r.mutedUntil) return false;
+  const t = Date.parse(r.mutedUntil); return !Number.isFinite(t) || t > Date.now();
+}
 let typingTimers = {};  // roomId -> { userId: timeoutId }
 let lastTypingSent = 0;
 
 let recorder    = null;
+let recStream   = null;
+let recAudioCtx = null;
+let recAnalyser = null;
+let recWaveTimer = null;
 let recChunks   = [];
 let recMime     = "";
 let recTimer    = null;
 let recSeconds  = 0;
+let recPointerStart = 0;
+let recHoldStarted = false;
+let recSuppressClick = false;
+let recCancelled = false;
+let pendingVoiceBlob = null;
+let pendingVoiceFile = null;
 const localIds  = new Set();
 let replyToPost = null;
 let outboxFlushing = false;
@@ -473,8 +499,30 @@ function createPostElement(post) {
         audio.classList.add("post-audio");
         audio.controls = true;
         audio.src = url;
-        bubble.appendChild(audio);
         watchAttachment(audio, post.id, file, "src");
+        if (VOICE_NOTES_ON) {
+          const row = document.createElement("div");
+          row.className = "post-audio-row";
+          const speeds = [1, 1.5, 2];
+          let speedIdx = 0;
+          const speedBtn = document.createElement("button");
+          speedBtn.type = "button";
+          speedBtn.className = "audio-speed-btn";
+          speedBtn.textContent = "1x";
+          speedBtn.setAttribute("aria-label", "Playback speed 1x");
+          speedBtn.addEventListener("click", () => {
+            speedIdx = (speedIdx + 1) % speeds.length;
+            const rate = speeds[speedIdx];
+            audio.playbackRate = rate;
+            speedBtn.textContent = `${rate}x`;
+            speedBtn.setAttribute("aria-label", `Playback speed ${rate}x`);
+          });
+          row.appendChild(audio);
+          row.appendChild(speedBtn);
+          bubble.appendChild(row);
+        } else {
+          bubble.appendChild(audio);
+        }
       } else if (mime.startsWith("video/")) {
         const video = document.createElement("video");
         video.classList.add("post-video");
@@ -661,6 +709,9 @@ const MESSAGE_MENU_ON = window.message_menu !== undefined
 const FORWARD_ON = window.forward !== false;
 const PINS_ON = window.pins !== false;
 const REPORTS_ON = window.reports !== false;
+const TYPING_ON = window.typing !== false;
+const RECEIPTS_ON = window.receipts !== false;
+const VOICE_NOTES_ON = window.voice_notes !== false;
 const MENU_REACTIONS = ["👍","❤️","😂","😮","😢","🔥"];
 const MENU_MORE_REACTIONS = ["👍","👎","❤️","🧡","💛","💚","💙","💜","😂","😍","😮","😢","😡","🔥","🎉","👏","🙏","💯","✨","🚀","😭","🥳","🤔","👀"];
 let menuState = { post: null, section: null, trigger: null, anchorRect: null };
@@ -2067,9 +2118,11 @@ function updateSendBtn() {
 
 
 // ============================================================
-//  Voice notes
+//  Voice notes (hold or tap to record, slide/button to cancel,
+//  preview before send, send through the normal outbox path)
 // ============================================================
 const REC_MAX_SECONDS = 120;
+const REC_WAVE_BARS = 18;
 
 function updateRecTimer() {
   const m = Math.floor(recSeconds / 60);
@@ -2078,9 +2131,50 @@ function updateRecTimer() {
   if (recSeconds >= REC_MAX_SECONDS) stopRecording();
 }
 
-async function toggleMic() {
-  if (recorder) { stopRecording(); return; }
+function initWaveform() {
+  if (!recWaveform) return;
+  recWaveform.textContent = "";
+  for (let i = 0; i < REC_WAVE_BARS; i++) recWaveform.appendChild(document.createElement("span"));
+}
 
+function stopWaveform() {
+  if (recWaveTimer) { clearInterval(recWaveTimer); recWaveTimer = null; }
+  if (recAudioCtx) { try { recAudioCtx.close(); } catch (_) {} recAudioCtx = null; }
+  recAnalyser = null;
+}
+
+function startWaveform(stream) {
+  initWaveform();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC || !stream) return;
+  try {
+    recAudioCtx = new AC();
+    const src = recAudioCtx.createMediaStreamSource(stream);
+    recAnalyser = recAudioCtx.createAnalyser();
+    recAnalyser.fftSize = 256;
+    src.connect(recAnalyser);
+    const data = new Uint8Array(recAnalyser.frequencyBinCount);
+    recWaveTimer = setInterval(() => {
+      if (!recAnalyser || !recWaveform) return;
+      recAnalyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i++) {
+        const v = (data[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / data.length);
+      const h = Math.max(3, Math.min(18, Math.round(3 + rms * 90)));
+      const bars = recWaveform.children;
+      for (let i = 0; i < bars.length - 1; i++) bars[i].style.height = bars[i + 1].style.height || "3px";
+      if (bars.length) bars[bars.length - 1].style.height = `${h}px`;
+    }, 120);
+  } catch (_) {
+    stopWaveform();
+  }
+}
+
+async function startRecording() {
+  if (!VOICE_NOTES_ON || recorder || pendingVoiceBlob) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia ||
       typeof MediaRecorder === "undefined") {
     showToast("Voice recording isn't supported in this browser.");
@@ -2095,6 +2189,7 @@ async function toggleMic() {
     showToast("Microphone permission was denied.");
     return;
   }
+  recStream = stream;
 
   try {
     const mimeType = MediaRecorder.isTypeSupported("audio/webm")
@@ -2107,43 +2202,54 @@ async function toggleMic() {
       : new MediaRecorder(stream);
     recMime   = recorder.mimeType || mimeType || "audio/webm";
     recChunks = [];
+    recCancelled = false;
 
     recorder.addEventListener("dataavailable", e => {
       if (e.data && e.data.size) recChunks.push(e.data);
     });
 
     recorder.addEventListener("stop", () => {
-      const blob = new Blob(recChunks, { type: recMime });
-      stream.getTracks().forEach(t => t.stop());
-      const ext = recMime.includes("mp4") ? "mp4" : "webm";
-      const file = new File([blob], `voice-note.${ext}`, {
-        type: recMime,
-        lastModified: Date.now()
-      });
-      if (file.size > 0) addAttachment(file);
+      const chunks = recChunks;
+      const mime = recMime;
+      const seconds = recSeconds;
+      const cancelled = recCancelled;
+      recChunks = [];
+      recCancelled = false;
+      if (recStream) { recStream.getTracks().forEach(t => t.stop()); recStream = null; }
+      if (cancelled) return;
+      const blob = new Blob(chunks, { type: mime });
+      if (blob.size > 0) showVoicePreview(blob, seconds);
       else showToast("Recording was empty.");
     });
 
     recorder.addEventListener("error", () => {
-      stopRecording();
+      stopRecording({ cancel: true });
       showToast("Recording failed.");
     });
 
     recorder.start();
     startRecUi();
+    startWaveform(stream);
   } catch (err) {
     console.error("mic start failed:", err);
+    recorder = null;
     stream.getTracks().forEach(t => t.stop());
+    recStream = null;
+    stopWaveform();
+    clearRecUi();
     showToast("Could not start recording.");
   }
 }
 
-function stopRecording() {
+function stopRecording({ cancel = false } = {}) {
   if (!recorder) return;
   const r = recorder;
   recorder = null;
+  recCancelled = !!cancel;
+  recHoldStarted = false;
   clearRecUi();
   if (r.state !== "inactive") r.stop();
+  else if (recStream) { recStream.getTracks().forEach(t => t.stop()); recStream = null; }
 }
 
 function startRecUi() {
@@ -2151,12 +2257,46 @@ function startRecUi() {
   recSeconds = 0;
   updateRecTimer();
   recStatus.classList.add("show");
+  initWaveform();
   recTimer = setInterval(() => {
     recSeconds++;
     updateRecTimer();
   }, 1000);
 }
 
+function showVoicePreview(blob, seconds) {
+  pendingVoiceBlob = blob;
+  const ext = String(blob.type || "").includes("mp4") ? "mp4" : "webm";
+  pendingVoiceFile = new File([blob], `voice-note.${ext}`, {
+    type: blob.type || "audio/webm",
+    lastModified: Date.now()
+  });
+  if (voicePreviewAudio) {
+    voicePreviewAudio.src = URL.createObjectURL(blob);
+    voicePreviewAudio.playbackRate = 1;
+  }
+  if (voicePreviewDuration) {
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    voicePreviewDuration.textContent = `Voice note · ${m}:${s.toString().padStart(2, "0")}`;
+  }
+  if (voicePreview) voicePreview.classList.add("show");
+}
+
+function closeVoicePreview() {
+  if (voicePreview) voicePreview.classList.remove("show");
+  if (voicePreviewAudio) {
+    if (voicePreviewAudio.src) URL.revokeObjectURL(voicePreviewAudio.src);
+    voicePreviewAudio.removeAttribute("src");
+  }
+  pendingVoiceBlob = null;
+  pendingVoiceFile = null;
+}
+
+async function toggleMic() {
+  if (recorder) { stopRecording(); return; }
+  await startRecording();
+}
 
 // ============================================================
 //  Rooms
@@ -2170,10 +2310,11 @@ function inviteLink(room) { return `${location.origin}/?join=${room.inviteCode}`
 function renderRoomsBar() {
   if (!roomsScroll) return;
   roomsScroll.textContent = "";
-  const makeChip = (label, active, badge, onClick) => {
+  const makeChip = (label, active, badge, onClick, muted) => {
     const b = document.createElement("button");
     b.type = "button";
-    b.className = "room-chip" + (active ? " active" : "");
+    b.className = "room-chip" + (active ? " active" : "") + (muted ? " muted" : "");
+    if (muted) b.setAttribute("aria-label", `${label} (muted)`);
     const t = document.createElement("span");
     t.className = "room-chip-name";
     t.textContent = label;
@@ -2189,7 +2330,10 @@ function renderRoomsBar() {
   };
   roomsScroll.appendChild(makeChip("Public board", currentRoomId === null, currentRoomId === null ? 0 : publicUnread, () => switchRoom(null)));
   for (const r of myRooms) {
-    roomsScroll.appendChild(makeChip(r.name, r.id === currentRoomId, r.id === currentRoomId ? 0 : (r.unread || 0), () => switchRoom(r.id)));
+    const muted = isRoomMuted(r.id);
+    roomsScroll.appendChild(makeChip(r.name, r.id === currentRoomId,
+      (r.id === currentRoomId || muted) ? 0 : (r.unread || 0),
+      () => switchRoom(r.id), muted));
   }
   if (roomInfoBtn) roomInfoBtn.style.display = currentRoomId ? "" : "none";
   const rm = currentRoom();
@@ -2261,12 +2405,13 @@ function roomSeenByOther(roomId, ts) {
 }
 function applyReadReceipts(roomId) {
   if (!roomId || roomId !== currentRoomId) return;
+  const show = RECEIPTS_ON && notifPrefs.read_receipts !== false;
   feed.querySelectorAll("section.post.own:not([data-pending=\"1\"])").forEach(section => {
     const ticks = section.querySelector(".post-ticks");
     if (!ticks) return;
-    const seen = roomSeenByOther(roomId, Number(section.dataset.ts || 0));
-    ticks.textContent = seen ? "✓✓" : "✓";
-    ticks.classList.toggle("seen", seen);
+    const seen = show && roomSeenByOther(roomId, Number(section.dataset.ts || 0));
+    ticks.textContent = (show && seen) ? "\u2713\u2713" : "\u2713";
+    ticks.classList.toggle("seen", !!(show && seen));
   });
 }
 
@@ -2285,20 +2430,27 @@ function clearTyping(roomId, userId) {
 function renderTypingStatus(roomId) {
   if (!typingStatus) return;
   if (roomId !== currentRoomId) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); return; }
-  const names = Object.keys((typingTimers[roomId] || {})).filter((v, i, a) => a.indexOf(v) === i);
-  if (!names.length) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); return; }
-  typingStatus.textContent = names.length === 1 ? "Someone is typing..." : "Several people are typing...";
+  const ids = Object.keys((typingTimers[roomId] || {})).filter((v, i, a) => a.indexOf(v) === i);
+  if (!ids.length) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); return; }
+  const names = ids.map(id => {
+    const m = (roomMembersState[roomId] || []).find(x => x.userId === id);
+    return m && m.name ? m.name : null;
+  }).filter(Boolean);
+  if (names.length === 1) typingStatus.textContent = `${names[0]} is typing...`;
+  else if (names.length === 2) typingStatus.textContent = `${names[0]} and ${names[1]} are typing...`;
+  else if (names.length > 2) typingStatus.textContent = "Several people are typing...";
+  else typingStatus.textContent = "Someone is typing...";
   typingStatus.classList.add("show");
 }
 function noteTyping(roomId, userId) {
-  if (!roomId || !userId || userId === currentUserId) return;
+  if (!TYPING_ON || !roomId || !userId || userId === currentUserId) return;
   const room = (typingTimers[roomId] = typingTimers[roomId] || {});
   clearTimeout(room[userId]);
   room[userId] = setTimeout(() => clearTyping(roomId, userId), 3000);
   renderTypingStatus(roomId);
 }
 async function sendTyping() {
-  if (!currentRoomId) return;
+  if (!TYPING_ON || !currentRoomId) return;
   const now = Date.now();
   if (now - lastTypingSent < 2000) return;
   lastTypingSent = now;
@@ -2404,6 +2556,12 @@ async function openRoomInfo() {
   roomInfoDelete.style.display = r.role === "owner" ? "" : "none";
   roomInfoError.textContent = "";
   roomInfoCopy.textContent = "Copy invite link";
+  if (roomInfoMute) roomInfoMute.value = isRoomMuted(r.id) ?
+    (r.mutedUntil && !/^9999-/.test(String(r.mutedUntil)) ? "until" : "always") : "off";
+  if (roomInfoMute && roomInfoMute.querySelector('option[value="until"]')) {
+    roomInfoMute.querySelector('option[value="until"]').textContent = r.mutedUntil ?
+      `Muted until ${new Date(r.mutedUntil).toLocaleString()}` : "Muted";
+  }
   roomInfoOverlay.style.display = "flex";
   roomInfoOpen = true;
   await refreshRoomMembers();
@@ -2415,7 +2573,9 @@ async function loadRoomReadState(roomId) {
     const res = await apiFetch(`/api/rooms/${roomId}/members`);
     if (!res.ok) return;
     const data = await parseJsonSafe(res);
-    for (const m of ((data && data.members) || [])) setRoomReadState(roomId, m.userId, m.lastReadAt);
+    const members = (data && data.members) || [];
+    roomMembersState[roomId] = members;
+    for (const m of members) setRoomReadState(roomId, m.userId, m.lastReadAt);
     if (roomId === currentRoomId) applyReadReceipts(roomId);
   } catch (_) {}
 }
@@ -2426,14 +2586,30 @@ async function refreshRoomMembers() {
     const res = await apiFetch(`/api/rooms/${r.id}/members`);
     if (!res.ok) return;
     const data = await parseJsonSafe(res);
-    for (const m of ((data && data.members) || [])) setRoomReadState(r.id, m.userId, m.lastReadAt);
+    const members = (data && data.members) || [];
+    roomMembersState[r.id] = members;
+    for (const m of members) setRoomReadState(r.id, m.userId, m.lastReadAt);
+    const meMember = members.find(m => m.userId === currentUserId);
+    if (meMember && meMember.mutedUntil !== undefined) {
+      r.mutedUntil = meMember.mutedUntil;
+      r.muted = !!meMember.muted;
+    }
     roomInfoMembers.textContent = "";
-    for (const m of ((data && data.members) || [])) {
+    for (const m of members) {
       const row = document.createElement("div");
       row.className = "room-member";
       const left = document.createElement("span");
-      left.textContent = m.name || "member";
-      if (m.role === "owner") { const tag=document.createElement("span"); tag.className="tag"; tag.textContent="owner"; left.appendChild(tag); }
+      left.className = "room-member-meta";
+      const nameEl = document.createElement("span");
+      nameEl.textContent = m.name || "member";
+      if (m.role === "owner") { const tag=document.createElement("span"); tag.className="tag"; tag.textContent="owner"; nameEl.appendChild(tag); }
+      left.appendChild(nameEl);
+      if (m.lastSeen) {
+        const seen = document.createElement("span");
+        seen.className = "room-member-lastseen";
+        seen.textContent = `last seen ${m.lastSeen}`;
+        left.appendChild(seen);
+      }
       row.appendChild(left);
       if (r.role === "owner" && m.userId !== currentUserId) {
         const btn = document.createElement("button");
@@ -2448,6 +2624,30 @@ async function refreshRoomMembers() {
       roomInfoMembers.appendChild(row);
     }
   } catch (_) {}
+}
+
+async function setRoomMute(duration) {
+  const r = currentRoom(); if (!r || duration === "until") return;
+  const body = duration === "off" ? { muted: false } : { duration };
+  try {
+    const res = await apiFetch(`/api/rooms/${r.id}/mute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) {
+      if (roomInfoError) roomInfoError.textContent = (data && data.error) || "Could not update mute setting.";
+      if (roomInfoMute) roomInfoMute.value = isRoomMuted(r.id) ? "always" : "off";
+      return;
+    }
+    r.mutedUntil = data.mutedUntil;
+    r.muted = !!data.muted;
+    if (roomInfoError) roomInfoError.textContent = "";
+    renderRoomsBar();
+  } catch (_) {
+    if (roomInfoError) roomInfoError.textContent = "Could not update mute setting.";
+  }
 }
 
 async function rotateInvite() {
@@ -2502,7 +2702,7 @@ async function handleRoomActivity(payload) {
   if (payload.kind === "created") {
     if (localIds.has(payload.postId)) { localIds.delete(payload.postId); return; }
     if (payload.roomId !== currentRoomId) {
-      room.unread = Math.min(99, (room.unread || 0) + 1);
+      if (!isRoomMuted(payload.roomId)) room.unread = Math.min(99, (room.unread || 0) + 1);
       renderRoomsBar();
       return;
     }
@@ -2558,13 +2758,58 @@ function clearRecUi() {
   micBtn.classList.remove("recording");
   if (recTimer) { clearInterval(recTimer); recTimer = null; }
   recStatus.classList.remove("show");
+  stopWaveform();
   updateSendBtn();
 }
 
 
 // ── Composer event listeners ──────────────────────────────────
 postBtn.addEventListener("click", submitPost);
-micBtn.addEventListener("click", toggleMic);
+if (!VOICE_NOTES_ON && micBtn) micBtn.style.display = "none";
+let recStartX = 0, recStartY = 0;
+micBtn.addEventListener("pointerdown", (e) => {
+  if (!VOICE_NOTES_ON) return;
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  if (recorder || pendingVoiceBlob) return;
+  recPointerStart = Date.now();
+  recHoldStarted = true;
+  recStartX = e.clientX; recStartY = e.clientY;
+  startRecording();
+});
+document.addEventListener("pointerup", () => {
+  if (!recHoldStarted) return;
+  recHoldStarted = false;
+  recSuppressClick = true; // the following click belongs to this pointer gesture
+  if (recorder && Date.now() - recPointerStart >= 450) stopRecording();
+});
+document.addEventListener("pointercancel", () => {
+  if (!recHoldStarted) return;
+  recHoldStarted = false;
+  if (recorder) stopRecording({ cancel: true });
+});
+document.addEventListener("pointermove", (e) => {
+  if (!recorder || !recHoldStarted) return;
+  if (e.clientX - recStartX < -90 || Math.abs(e.clientY - recStartY) > 110) {
+    stopRecording({ cancel: true });
+    showToast("Recording cancelled.");
+  }
+});
+micBtn.addEventListener("click", () => {
+  if (recSuppressClick) { recSuppressClick = false; return; }
+  toggleMic();
+});
+if (recCancelBtn) recCancelBtn.addEventListener("click", () => {
+  if (!recorder) return;
+  stopRecording({ cancel: true });
+  showToast("Recording cancelled.");
+});
+if (voiceSend) voiceSend.addEventListener("click", () => {
+  if (!pendingVoiceFile) return;
+  addAttachment(pendingVoiceFile);
+  closeVoicePreview();
+  submitPost();
+});
+if (voiceDiscard) voiceDiscard.addEventListener("click", closeVoicePreview);
 loadOlderBtn.addEventListener("click", loadOlderPosts);
 
 
@@ -2836,6 +3081,8 @@ function applyPrefsToForm(p) {
   if (prefMentions) prefMentions.checked = !!notifPrefs.mentions;
   if (prefCalls) prefCalls.checked = !!notifPrefs.calls;
   if (prefDigest) prefDigest.checked = !!notifPrefs.digest;
+  if (prefReadReceipts) prefReadReceipts.checked = notifPrefs.read_receipts !== false;
+  if (prefLastSeen) prefLastSeen.checked = notifPrefs.last_seen_visible !== false;
   if (prefQuietStart) prefQuietStart.value = (notifPrefs.quiet_start === null || notifPrefs.quiet_start === undefined) ? "" : String(notifPrefs.quiet_start);
   if (prefQuietEnd) prefQuietEnd.value = (notifPrefs.quiet_end === null || notifPrefs.quiet_end === undefined) ? "" : String(notifPrefs.quiet_end);
 }
@@ -2855,6 +3102,8 @@ async function saveNotificationPrefs() {
     mentions: !!prefMentions?.checked,
     calls: !!prefCalls?.checked,
     digest: !!prefDigest?.checked,
+    read_receipts: prefReadReceipts ? !!prefReadReceipts.checked : true,
+    last_seen_visible: prefLastSeen ? !!prefLastSeen.checked : true,
     quiet_start: prefQuietStart && prefQuietStart.value !== "" ? Number(prefQuietStart.value) : null,
     quiet_end: prefQuietEnd && prefQuietEnd.value !== "" ? Number(prefQuietEnd.value) : null,
     tz: notifTz()
@@ -4171,6 +4420,7 @@ if (roomInfoCopy) roomInfoCopy.addEventListener('click', async () => {
 if (roomInfoRotate) roomInfoRotate.addEventListener('click', rotateInvite);
 if (roomInfoLeave) roomInfoLeave.addEventListener('click', leaveCurrentRoom);
 if (roomInfoDelete) roomInfoDelete.addEventListener('click', deleteCurrentRoom);
+if (roomInfoMute) roomInfoMute.addEventListener('change', () => setRoomMute(roomInfoMute.value));
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && currentRoomId) markRoomReadSoon(currentRoomId);
 });
