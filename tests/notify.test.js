@@ -114,6 +114,7 @@ process.env.VAPID_PRIVATE_KEY = 'test-private';
 process.env.VAPID_SUBJECT = 'mailto:test@example.com';
 
 const notify = require('../lib/notify');
+const alive = require('../lib/alive');
 
 async function test(name, fn) {
   try {
@@ -358,6 +359,46 @@ async function test(name, fn) {
     assert.equal(r1.sent, 1);
     assert.equal(fakeWebPush._sent.length, 1);
     assert.match(fakeWebPush._sent[0].payload.body, /2 new messages/);
+  });
+
+  await test('muted room sends no message push; mentions break through when enabled', async () => {
+    fakeWebPush._sent.length = 0;
+    const state = {};
+    const sb = makeFakeSupabase(state);
+    const forever = alive.MUTE_FOREVER_UNTIL;
+    const future = new Date(Date.now() + 3600_000).toISOString();
+    const expired = '2020-01-01T00:00:00.000Z';
+    await sb.from('profiles').insert({ id:'author', username:'alice' });
+    await sb.from('profiles').insert({ id:'muted1', username:'bob' });
+    await sb.from('profiles').insert({ id:'muted2', username:'carol' });
+    await sb.from('profiles').insert({ id:'unmuted', username:'dave' });
+    await sb.from('profiles').insert({ id:'expired', username:'eve' });
+    for (const uid of ['muted1','muted2','unmuted','expired']) {
+      await sb.from('push_subscriptions').insert({ user_id:uid, endpoint:'https://fcm.googleapis.com/fcm/send/'+uid, p256dh:'p', auth:'a' });
+    }
+    await sb.from('room_members').insert({ room_id:'r1', user_id:'author', role:'owner' });
+    await sb.from('room_members').insert({ room_id:'r1', user_id:'muted1', role:'member', muted_until:forever });
+    await sb.from('room_members').insert({ room_id:'r1', user_id:'muted2', role:'member', muted_until:future });
+    await sb.from('room_members').insert({ room_id:'r1', user_id:'unmuted', role:'member' });
+    await sb.from('room_members').insert({ room_id:'r1', user_id:'expired', role:'member', muted_until:expired });
+    // muted2 has mentions off so even a mention must not break through
+    await sb.from('notification_prefs').insert({ user_id:'muted2', messages:true, mentions:false, calls:true, digest:true, tz:'UTC' });
+    const logEvent = async () => {};
+
+    // plain message: only unmuted and expired-pretend-muted members get push
+    await notify.notifyNewPost(sb, logEvent, { id:'p1', author_id:'author', text:'hello everyone', room_id:'r1' }, 'alice', { roomId:'r1', roomName:'Squad' });
+    for (const uid of ['muted1','muted2','unmuted','expired']) await notify.flushQueue(sb, logEvent, uid);
+    const pushed = fakeWebPush._sent.map(x => x.sub.endpoint.split('/').pop());
+    assert.deepEqual(pushed.sort(), ['expired','unmuted']);
+
+    // mention breaks through mute when mentions enabled (muted1), but not when off (muted2)
+    fakeWebPush._sent.length = 0;
+    await notify.notifyNewPost(sb, logEvent, { id:'p2', author_id:'author', text:'hey @bob and @carol', room_id:'r1' }, 'alice', { roomId:'r1', roomName:'Squad' });
+    for (const uid of ['muted1','muted2','unmuted','expired']) await notify.flushQueue(sb, logEvent, uid);
+    const mentionPushed = fakeWebPush._sent.filter(x => x.payload.type === 'mention').map(x => x.sub.endpoint.split('/').pop());
+    assert.deepEqual(mentionPushed, ['muted1']);
+    const msgPushed = fakeWebPush._sent.filter(x => x.payload.type === 'message').map(x => x.sub.endpoint.split('/').pop());
+    assert.deepEqual(msgPushed.sort(), ['expired','unmuted']);
   });
 
 })();

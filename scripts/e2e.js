@@ -562,6 +562,82 @@ async function main() {
       r = await fetch(`${BASE}/api/posts/${reportPost.id}/report`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ reason:"bad_reason" }) });
       check(r.status === 400, `invalid report reason -> 400 (got ${r.status})`);
     }
+
+    console.log("\nTyping / Read receipts / Mute / Last seen (Phase 2C)");
+    const rid = room.room.id;
+    // Non-members get the same 404 as missing rooms; inputs are validated.
+    r = await fetch(`${BASE}/api/rooms/${rid}/typing`, { method:"POST", headers: auth(C) });
+    check(r.status === 404, `outsider cannot send typing -> 404 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/read`, { method:"POST", headers: auth(C) });
+    check(r.status === 404, `outsider cannot mark read -> 404 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/members`, { headers: auth(C) });
+    check(r.status === 404, `outsider cannot list members -> 404 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/mute`, { method:"POST", headers:{...auth(C),"Content-Type":"application/json"}, body: JSON.stringify({ duration:"8h" }) });
+    check(r.status === 404, `outsider cannot mute -> 404 (got ${r.status})`);
+
+    // Throttle: repeated member typing pings are accepted but only one
+    // broadcast within the throttle window (verified in tests/alive.test.js).
+    r = await fetch(`${BASE}/api/rooms/${rid}/typing`, { method:"POST", headers: auth(A) });
+    check(r.status === 204, `member typing ping -> 204 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/typing`, { method:"POST", headers: auth(A) });
+    check(r.status === 204, `throttled typing ping -> 204 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/read`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ upTo: -1 }) });
+    check(r.status === 400, `invalid read marker -> 400 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/read`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ upTo: Date.now() }) });
+    check(r.status === 204, `member read marker -> 204 (got ${r.status})`);
+
+    r = await fetch(`${BASE}/api/rooms/${rid}/members`, { headers: auth(B) });
+    const memBefore = await r.json().catch(() => ({}));
+    check(r.status === 200 && memBefore.you === B.id && (memBefore.members || []).length === 2,
+      `member can list members (got ${r.status})`);
+    const meRow = (memBefore.members || []).find(m => m.userId === B.id);
+    const otherRow = (memBefore.members || []).find(m => m.userId === A.id);
+    check(meRow && typeof meRow.lastReadAt === "number" && meRow.mutedUntil === null && meRow.muted === false,
+      "viewer sees own read state and mute status");
+    check(otherRow && otherRow.mutedUntil === null && otherRow.muted === false,
+      "viewer does not see another member's mute status");
+
+    // Mute durations and unmute.
+    r = await fetch(`${BASE}/api/rooms/${rid}/mute`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ duration:"bogus" }) });
+    check(r.status === 400, `invalid mute duration -> 400 (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/mute`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ duration:"8h" }) });
+    const muted8h = await r.json().catch(() => ({}));
+    check(r.status === 200 && muted8h.muted === true && !!muted8h.mutedUntil && !/^9999-/.test(muted8h.mutedUntil),
+      `mute 8h -> 200 with finite mutedUntil (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/mute`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ duration:"always" }) });
+    const mutedAlways = await r.json().catch(() => ({}));
+    check(r.status === 200 && mutedAlways.muted === true && /^9999-/.test(String(mutedAlways.mutedUntil)),
+      `mute always -> 200 with sentinel mutedUntil (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/members`, { headers: auth(B) });
+    const memMuted = await r.json().catch(() => ({}));
+    check((memMuted.members || []).find(m => m.userId === B.id)?.muted === true
+      && (memMuted.members || []).find(m => m.userId === A.id)?.muted === false,
+      "mute is visible only to the muted member");
+    r = await fetch(`${BASE}/api/rooms/${rid}/mute`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ muted:false }) });
+    const unmuted = await r.json().catch(() => ({}));
+    check(r.status === 200 && unmuted.muted === false && unmuted.mutedUntil === null,
+      `unmute -> 200 with null mutedUntil (got ${r.status})`);
+
+    // Mutual privacy opt-out: A disables receipts and last seen, so neither
+    // B's view of A nor A's view of B exposes them.
+    r = await fetch(`${BASE}/api/notification-prefs`, { method:"PUT", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ read_receipts:false, last_seen_visible:false }) });
+    check(r.status === 200, `A opts out of receipts and last seen (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/members`, { headers: auth(B) });
+    const memOptOut = await r.json().catch(() => ({}));
+    const aFromB = (memOptOut.members || []).find(m => m.userId === A.id);
+    check(aFromB && aFromB.lastReadAt === 0 && aFromB.lastSeen === null,
+      "A's receipts and last seen are hidden from B");
+    r = await fetch(`${BASE}/api/rooms/${rid}/members`, { headers: auth(A) });
+    const memOptOutA = await r.json().catch(() => ({}));
+    const bFromA = (memOptOutA.members || []).find(m => m.userId === B.id);
+    check(bFromA && bFromA.lastReadAt === 0 && bFromA.lastSeen === null,
+      "B's receipts and last seen are hidden from A (mutual opt-out)");
+    r = await fetch(`${BASE}/api/notification-prefs`, { method:"PUT", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ read_receipts:true, last_seen_visible:true }) });
+    check(r.status === 200, `A restores receipts and last seen (got ${r.status})`);
+    r = await fetch(`${BASE}/api/rooms/${rid}/members`, { headers: auth(B) });
+    const memRestored = await r.json().catch(() => ({}));
+    check((memRestored.members || []).every(m => m.lastSeen === null || ["today","yesterday","earlier"].includes(m.lastSeen)),
+      "last seen is coarse when visible");
   }
 
   console.log("\nMessage menu (Phase 2A)");
