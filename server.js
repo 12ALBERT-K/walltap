@@ -1,4 +1,4 @@
-require("dotenv").config();
+﻿require("dotenv").config();
 const express    = require("express");
 const path       = require("path");
 const crypto     = require("crypto");
@@ -8,6 +8,7 @@ const { Pool }   = require("pg");
 const { hasVapid, getPublicKey, isAllowedEndpoint } = require("./lib/push");
 const notify = require("./lib/notify");
 const mod = require("./lib/moderation");
+const alive = require("./lib/alive");
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -61,6 +62,10 @@ const MESSAGE_MENU_ENABLED = flagEnabled("message_menu", "MESSAGE_MENU_ENABLED")
 const FORWARD_ENABLED = flagEnabled("forward", "FORWARD_ENABLED");
 const PINS_ENABLED = flagEnabled("pins", "PINS_ENABLED");
 const REPORTS_ENABLED = flagEnabled("reports", "REPORTS_ENABLED");
+// Phase 2C feature flags.
+const TYPING_ENABLED = flagEnabled("typing", "TYPING_ENABLED");
+const RECEIPTS_ENABLED = flagEnabled("receipts", "RECEIPTS_ENABLED");
+const VOICE_NOTES_ENABLED = flagEnabled("voice_notes", "VOICE_NOTES_ENABLED");
 const REPORT_AUTO_HIDE_THRESHOLD = mod.autoHideThreshold(process.env.REPORT_AUTO_HIDE_THRESHOLD);
 const SYNC_MAX_DAYS = 7;
 const SYNC_MAX_ITEMS = 200;
@@ -134,9 +139,11 @@ const SCHEMA_SQL = `
     role         text NOT NULL DEFAULT 'member' CHECK (role IN ('owner','member')),
     joined_at    timestamptz NOT NULL DEFAULT now(),
     last_read_at timestamptz NOT NULL DEFAULT now(),
+    muted_until  timestamptz,
     PRIMARY KEY (room_id, user_id)
   );
   CREATE INDEX IF NOT EXISTS room_members_user_idx ON room_members(user_id);
+  ALTER TABLE room_members ADD COLUMN IF NOT EXISTS muted_until timestamptz;
   ALTER TABLE rooms ENABLE ROW LEVEL SECURITY;
   ALTER TABLE room_members ENABLE ROW LEVEL SECURITY;
   REVOKE ALL ON public.rooms FROM anon, authenticated;
@@ -365,10 +372,16 @@ const SCHEMA_SQL = `
     last_seen_at     timestamptz,
     last_digest_at   timestamptz,
     ignored_digests  integer NOT NULL DEFAULT 0,
+    read_receipts    boolean NOT NULL DEFAULT true,
+    last_seen_visible boolean NOT NULL DEFAULT true,
     created_at       timestamptz NOT NULL DEFAULT now(),
     updated_at       timestamptz NOT NULL DEFAULT now()
   );
+  ALTER TABLE notification_prefs ADD COLUMN IF NOT EXISTS read_receipts boolean NOT NULL DEFAULT true;
+  ALTER TABLE notification_prefs ADD COLUMN IF NOT EXISTS last_seen_visible boolean NOT NULL DEFAULT true;
   ALTER TABLE notification_prefs ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.notification_prefs FROM anon, authenticated;
+  REVOKE ALL ON public.push_subscriptions FROM anon, authenticated;
 
 
   -- admin_profiles: exposes auth.users.email to admins only.
@@ -596,7 +609,10 @@ app.get("/config.js", (req, res) => {
     `window.MESSAGE_MENU_ENABLED=${JSON.stringify(MESSAGE_MENU_ENABLED)};` +
     `window.forward=${JSON.stringify(FORWARD_ENABLED)};` +
     `window.pins=${JSON.stringify(PINS_ENABLED)};` +
-    `window.reports=${JSON.stringify(REPORTS_ENABLED)};`
+    `window.reports=${JSON.stringify(REPORTS_ENABLED)};` +
+    `window.typing=${JSON.stringify(TYPING_ENABLED)};` +
+    `window.receipts=${JSON.stringify(RECEIPTS_ENABLED)};` +
+    `window.voice_notes=${JSON.stringify(VOICE_NOTES_ENABLED)};`
   );
 });
 
@@ -922,7 +938,7 @@ const normInvite = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, ""
 async function membershipOf(roomId, userId) {
   if (!UUID_RE.test(String(roomId || ""))) return null;
   const { data: m, error } = await supabase
-    .from("room_members").select("room_id, role, last_read_at")
+    .from("room_members").select("room_id, role, last_read_at, muted_until")
     .eq("room_id", roomId).eq("user_id", userId).maybeSingle();
   if (error || !m) return null;
   const { data: room } = await supabase
@@ -1182,6 +1198,7 @@ const roomLimiter = rateLimit({ windowMs: 60 * 1000, max: 40 });
 const joinLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
 
 async function roomSummary(roomRow, member, userId) {
+  const muted = alive.isMuted(member);
   const since = member.last_read_at ? Date.parse(member.last_read_at) : 0;
   const { count } = await supabase
     .from("posts").select("id", { count: "exact", head: true })
@@ -1191,13 +1208,15 @@ async function roomSummary(roomRow, member, userId) {
     name: roomRow.name,
     role: member.role,
     inviteCode: roomRow.invite_code,
-    unread: Math.min(count || 0, 99)
+    unread: Math.min(count || 0, 99),
+    mutedUntil: member.muted_until || null,
+    muted
   };
 }
 
 app.get("/api/rooms", getLimiter, requireAuth, asyncHandler(async (req, res) => {
   const { data: mem, error } = await supabase
-    .from("room_members").select("room_id, role, last_read_at").eq("user_id", req.user.id);
+    .from("room_members").select("room_id, role, last_read_at, muted_until").eq("user_id", req.user.id);
   if (error) return res.status(500).json({ error: "Could not load rooms." });
   if (!mem || !mem.length) return res.json({ rooms: [] });
   const { data: rooms, error: rErr } = await supabase
@@ -1265,22 +1284,49 @@ app.post("/api/rooms/join", joinLimiter, requireAuth, asyncHandler(async (req, r
   res.json({ room: { id: room.id, name: room.name, role: "member", inviteCode: room.invite_code, unread: 0 } });
 }));
 
+async function getPrefsMapSafe(userIds) {
+  const ids = [...new Set((userIds || []).filter(Boolean))];
+  if (!ids.length) return new Map();
+  try {
+    const { data } = await supabase.from("notification_prefs")
+      .select("user_id, read_receipts, last_seen_visible, last_seen_at").in("user_id", ids);
+    const map = new Map();
+    for (const row of (data || [])) map.set(row.user_id, row);
+    return map;
+  } catch (_) {
+    return new Map();
+  }
+}
+
 app.get("/api/rooms/:id/members", getLimiter, requireAuth, asyncHandler(async (req, res) => {
   const me = await membershipOf(req.params.id, req.user.id);
   if (!me) return res.status(404).json({ error: "Room not found." });
   const { data: rows, error } = await supabase
-    .from("room_members").select("user_id, role, joined_at, last_read_at").eq("room_id", req.params.id).order("joined_at", { ascending: true });
+    .from("room_members").select("user_id, role, joined_at, last_read_at, muted_until")
+    .eq("room_id", req.params.id).order("joined_at", { ascending: true });
   if (error) return res.status(500).json({ error: "Could not load members." });
   const ids = (rows || []).map(r => r.user_id);
-  const { data: profs } = ids.length ? await supabase.from("profiles").select("id, username").in("id", ids) : { data: [] };
+  const [{ data: profs }, prefsMap] = await Promise.all([
+    ids.length ? supabase.from("profiles").select("id, username").in("id", ids) : Promise.resolve({ data: [] }),
+    getPrefsMapSafe(ids)
+  ]);
   const names = new Map((profs || []).map(p => [p.id, p.username]));
+  const viewerPrefs = prefsMap.get(req.user.id) || {};
   res.json({
-    members: (rows || []).map(r => ({
-      userId: r.user_id,
-      name: names.get(r.user_id) || "member",
-      role: r.role,
-      lastReadAt: r.last_read_at ? Date.parse(r.last_read_at) : 0,
-    })),
+    members: (rows || []).map(r => {
+      const prefs = prefsMap.get(r.user_id) || {};
+      return {
+        userId: r.user_id,
+        name: names.get(r.user_id) || "member",
+        role: r.role,
+        // Receipts and last seen are mutual opt-outs; content-free.
+        lastReadAt: RECEIPTS_ENABLED && alive.canShareReadReceipt(viewerPrefs, prefs)
+          ? (r.last_read_at ? Date.parse(r.last_read_at) : 0) : 0,
+        lastSeen: alive.canSeeLastSeen(viewerPrefs, prefs) ? alive.coarseLastSeen(prefs.last_seen_at) : null,
+        mutedUntil: r.user_id === req.user.id ? (r.muted_until || null) : null,
+        muted: r.user_id === req.user.id ? alive.isMuted(r) : false,
+      };
+    }),
     you: req.user.id
   });
 }));
@@ -1299,35 +1345,71 @@ app.post("/api/rooms/:id/read", getLimiter, requireAuth, asyncHandler(async (req
   const nextIso = new Date(Math.max(prev, upTo, Date.now())).toISOString();
   await supabase.from("room_members").update({ last_read_at: nextIso })
     .eq("room_id", req.params.id).eq("user_id", req.user.id);
-  broadcast("room-activity", { roomId: req.params.id, kind: "read", userId: req.user.id, upTo: Date.parse(nextIso) });
+
+  // Read still updates the member's own unread marker. The content-free
+  // receipt broadcast is skipped if disabled by flag or either side opted out.
+  let shouldBroadcast = false;
+  if (RECEIPTS_ENABLED) {
+    const myPrefs = (await getPrefsMapSafe([req.user.id])).get(req.user.id) || {};
+    const { data: members } = await supabase.from("room_members").select("user_id").eq("room_id", req.params.id);
+    const ids = (members || []).map(m => m.user_id).filter(id => id !== req.user.id);
+    const others = [...(await getPrefsMapSafe(ids)).values()];
+    shouldBroadcast = alive.shouldBroadcastRead(true, myPrefs, others);
+  }
+  if (shouldBroadcast) {
+    broadcast("room-activity", { roomId: req.params.id, kind: "read", userId: req.user.id, upTo: Date.parse(nextIso) });
+  }
   res.status(204).end();
 }));
 
 const typingLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
 const lastTyping = new Map(); // roomId:userId -> ms
+async function anotherMemberOnline(roomId, userId, now = Date.now()) {
+  if (alive.hasRecentOtherTyping(lastTyping, roomId, userId, now)) return true;
+  // Fallback: another member seen recently who shares last-seen.
+  try {
+    const { data: members } = await supabase.from("room_members").select("user_id").eq("room_id", roomId);
+    const ids = (members || []).map(m => m.user_id).filter(id => id && id !== userId);
+    if (!ids.length) return false;
+    const { data: prefs } = await supabase.from("notification_prefs")
+      .select("user_id, last_seen_at, last_seen_visible").in("user_id", ids);
+    return alive.hasRecentlySeenMember(prefs || [], userId, now);
+  } catch (_) {
+    return false;
+  }
+}
 app.post("/api/rooms/:id/typing", typingLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!TYPING_ENABLED) return res.status(404).json({ error: "Not found." });
   const me = await membershipOf(req.params.id, req.user.id);
   if (!me) return res.status(404).json({ error: "Room not found." });
   const key = `${req.params.id}:${req.user.id}`;
   const now = Date.now();
-  const prev = lastTyping.get(key) || 0;
-  if (now - prev < 1500) return res.status(204).end();
+  alive.pruneTyping(lastTyping, now);
+  if (alive.isTypingThrottled(lastTyping, key, now)) return res.status(204).end();
+  const canBroadcast = await anotherMemberOnline(req.params.id, req.user.id, now);
   lastTyping.set(key, now);
-  broadcast("room-activity", { roomId: req.params.id, kind: "typing", userId: req.user.id, at: now });
+  if (canBroadcast) {
+    broadcast("room-activity", { roomId: req.params.id, kind: "typing", userId: req.user.id, at: now });
+  }
   res.status(204).end();
 }));
 
-app.post("/api/rooms/:id/rotate-code", roomLimiter, requireAuth, asyncHandler(async (req, res) => {
+const muteLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
+app.post("/api/rooms/:id/mute", muteLimiter, requireAuth, asyncHandler(async (req, res) => {
   const me = await membershipOf(req.params.id, req.user.id);
   if (!me) return res.status(404).json({ error: "Room not found." });
-  if (me.role !== "owner") return res.status(403).json({ error: "Only the room owner can do that." });
-  for (let i = 0; i < 5; i++) {
-    const code = newInviteCode();
-    const { error } = await supabase.from("rooms").update({ invite_code: code }).eq("id", req.params.id);
-    if (!error) return res.json({ inviteCode: code });
-    if (error.code !== "23505") break;
+  const body = req.body || {};
+  let mutedUntil = null;
+  if (body.muted === false || body.duration === "off" || body.duration === null) {
+    mutedUntil = null;
+  } else {
+    mutedUntil = alive.muteUntilFromDuration(body.duration);
+    if (!mutedUntil) return res.status(400).json({ error: "Invalid mute duration." });
   }
-  res.status(500).json({ error: "Could not change the invite code." });
+  const { error } = await supabase.from("room_members").update({ muted_until: mutedUntil })
+    .eq("room_id", req.params.id).eq("user_id", req.user.id);
+  if (error) return res.status(500).json({ error: "Failed to update mute setting." });
+  res.json({ ok: true, roomId: req.params.id, mutedUntil, muted: alive.isMuted({ muted_until: mutedUntil }) });
 }));
 
 app.post("/api/rooms/:id/kick", roomLimiter, requireAuth, asyncHandler(async (req, res) => {

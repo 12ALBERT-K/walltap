@@ -8,14 +8,14 @@
     envVars:
       - key: NODE_VERSION
         value: 20
-      # Supabase project settings (Project Settings â†’ API)
+      # Supabase project settings (Project Settings → API)
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_ANON_KEY
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
-      # Supabase Postgres connection string (Project Settings â†’ Database â†’ Connection pooling)
+      # Supabase Postgres connection string (Project Settings → Database → Connection pooling)
       - key: DATABASE_URL
         sync: false
       # Optional upload limits
@@ -35,6 +35,13 @@
       - key: pins
         value: "1"
       - key: reports
+        value: "1"
+      # Phase 2C: typing, read receipts, voice notes
+      - key: typing
+        value: "1"
+      - key: receipts
+        value: "1"
+      - key: voice_notes
         value: "1"
       - key: REPORT_AUTO_HIDE_THRESHOLD
         value: "0"
