@@ -136,6 +136,7 @@ const roomInfoMembers = document.getElementById("roominfo-members");
 const roomInfoRotate = document.getElementById("roominfo-rotate");
 const roomInfoLeave = document.getElementById("roominfo-leave");
 const roomInfoDelete = document.getElementById("roominfo-delete");
+const roomInfoExport = document.getElementById("roominfo-export");
 const roomInfoError = document.getElementById("roominfo-error");
 const roomInfoClose = document.getElementById("roominfo-close");
 const roomInfoMute = document.getElementById("roominfo-mute");
@@ -743,6 +744,7 @@ const CALL_LOG_ON = window.call_log !== false;
 const GROUP_CALLS_ON = window.group_calls === true;
 const LIVEKIT_URL = typeof window.livekit_url === "string" ? window.livekit_url : "";
 const SEARCH_ON = window.search !== false;
+const EXPORT_ON = window.export_transcript !== false;
 const MENU_REACTIONS = ["👍","❤️","😂","😮","😢","🔥"];
 const MENU_MORE_REACTIONS = ["👍","👎","❤️","🧡","💛","💚","💙","💜","😂","😍","😮","😢","😡","🔥","🎉","👏","🙏","💯","✨","🚀","😭","🥳","🤔","👀"];
 let menuState = { post: null, section: null, trigger: null, anchorRect: null };
@@ -2766,6 +2768,7 @@ async function openRoomInfo() {
   roomInfoRotate.style.display = r.role === "owner" ? "" : "none";
   roomInfoDelete.style.display = r.role === "owner" ? "" : "none";
   if (roomInfoGroupCall) roomInfoGroupCall.style.display = GROUP_CALLS_ON ? "" : "none";
+  if (roomInfoExport) roomInfoExport.style.display = EXPORT_ON ? "" : "none";
   roomInfoError.textContent = "";
   roomInfoCopy.textContent = "Copy invite link";
   if (roomInfoMute) roomInfoMute.value = isRoomMuted(r.id) ?
@@ -4925,6 +4928,19 @@ if (roomInfoCopy) roomInfoCopy.addEventListener('click', async () => {
 if (roomInfoRotate) roomInfoRotate.addEventListener('click', rotateInvite);
 if (roomInfoLeave) roomInfoLeave.addEventListener('click', leaveCurrentRoom);
 if (roomInfoDelete) roomInfoDelete.addEventListener('click', deleteCurrentRoom);
+if (roomInfoExport) roomInfoExport.addEventListener('click', async () => {
+  const r = currentRoom(); if (!r) return;
+  try {
+    const res = await apiFetch(`/api/rooms/${encodeURIComponent(r.id)}/export?format=json`);
+    if (!res.ok) { if (roomInfoError) roomInfoError.textContent = "Export failed."; return; }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `walltap-room-${r.id}-export.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  } catch (_) { if (roomInfoError) roomInfoError.textContent = "Export failed."; }
+});
 if (roomInfoMute) roomInfoMute.addEventListener('change', () => setRoomMute(roomInfoMute.value));
 if (roomInfoGroupCall) roomInfoGroupCall.addEventListener('click', () => { joinGroupCall().catch(() => {}); });
 if (groupCallClose) groupCallClose.addEventListener('click', () => { leaveGroupCall().catch(() => {}); });

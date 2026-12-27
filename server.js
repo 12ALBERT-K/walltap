@@ -72,6 +72,7 @@ const VOICE_NOTES_ENABLED = flagEnabled("voice_notes", "VOICE_NOTES_ENABLED");
 const CALL_LOG_ENABLED = flagEnabled("call_log", "CALL_LOG_ENABLED");
 // Phase 4 feature flags.
 const SEARCH_ENABLED = flagEnabled("search", "SEARCH_ENABLED");
+const EXPORT_ENABLED = flagEnabled("export_transcript", "EXPORT_TRANSCRIPT_ENABLED");
 // LiveKit group calls (room-scoped). Requires LIVEKIT_* env vars; never logged.
 const LIVEKIT_URL = String(process.env.LIVEKIT_URL || "").trim();
 const LIVEKIT_API_KEY = String(process.env.LIVEKIT_API_KEY || "").trim();
@@ -666,7 +667,8 @@ app.get("/config.js", (req, res) => {
     `window.call_log=${JSON.stringify(CALL_LOG_ENABLED)};` +
     `window.group_calls=${JSON.stringify(GROUP_CALLS_ENABLED)};` +
     `window.livekit_url=${JSON.stringify(GROUP_CALLS_ENABLED ? LIVEKIT_URL : "")};` +
-    `window.search=${JSON.stringify(SEARCH_ENABLED)};`
+    `window.search=${JSON.stringify(SEARCH_ENABLED)};` +
+    `window.export_transcript=${JSON.stringify(EXPORT_ENABLED)};`
   );
 });
 
@@ -1377,6 +1379,15 @@ app.get("/api/calls/events/:id", callEventLimiter, requireAuth, asyncHandler(asy
 }));
 
 
+function escapeHtml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // -- Search (Phase 4) --------------------------------------------------------
 // Server-side FTS only. Scoped to public board + caller's rooms. Never returns
 // deleted or hidden messages. No query text in logs.
@@ -1436,6 +1447,52 @@ app.get("/api/search", searchLimiter, requireAuth, asyncHandler(async (req, res)
     console.error("GET /api/search failed:", err.message);
     return res.status(500).json({ error: "Search failed." });
   }
+}));
+
+// -- Export (Phase 4) --------------------------------------------------------
+const exportLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
+app.get("/api/rooms/:id/export", exportLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!EXPORT_ENABLED) return res.status(404).json({ error: "Not found." });
+  const roomId = req.params.id;
+  if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
+  const member = await membershipOf(roomId, req.user.id);
+  if (!member) return res.status(404).json({ error: "Not found." });
+
+  const format = String(req.query.format || "json").toLowerCase();
+  if (format !== "json" && format !== "html") return res.status(400).json({ error: "Invalid format." });
+  const limit = 1000;
+
+  const { data: room } = await supabase.from("rooms").select("id,name").eq("id", roomId).is("deleted_at", null).maybeSingle();
+  if (!room) return res.status(404).json({ error: "Not found." });
+
+  const { data: rows, error } = await supabase
+    .from("posts").select("id, author, author_id, text, timestamp, edited_at")
+    .eq("room_id", roomId).is("deleted_at", null)
+    .order("timestamp", { ascending: true }).limit(limit + 1);
+  if (error) return res.status(500).json({ error: "Export failed." });
+  const capped = (rows || []).length > limit;
+  const items = (rows || []).slice(0, limit).map(r => ({
+    id: r.id, author: r.author || "user", authorId: r.author_id,
+    text: String(r.text || ""), timestamp: Number(r.timestamp),
+    editedAt: r.edited_at || null,
+  }));
+
+  logEvent("export_used", req.user.id, { room_id: roomId, format, count: items.length, capped });
+
+  if (format === "html") {
+    const title = `Walltap export - ${escapeHtml(room.name || "room")}`;
+    const body = items.map(m => {
+      const when = new Date(m.timestamp).toISOString();
+      return `<li><div class="meta"><strong>${escapeHtml(m.author)}</strong> <time datetime="${escapeHtml(when)}">${escapeHtml(when)}</time></div><div class="text">${escapeHtml(m.text)}</div></li>`;
+    }).join("\n");
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,sans-serif;max-width:800px;margin:24px auto;padding:0 16px;}li{margin:0 0 12px;} .meta{color:#555;font-size:12px;} .text{white-space:pre-wrap;}</style></head><body><h1>${title}</h1><p>Exported ${items.length} message(s)${capped ? " (capped)" : ""}.</p><ol>${body}</ol></body></html>`;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="walltap-room-${roomId}-export.html"`);
+    return res.send(html);
+  }
+
+  res.setHeader("Content-Disposition", `attachment; filename="walltap-room-${roomId}-export.json"`);
+  res.json({ room: { id: room.id, name: room.name }, exportedAt: new Date().toISOString(), capped, count: items.length, messages: items });
 }));
 
 // -- LiveKit group calls (room-scoped) ---------------------------------------

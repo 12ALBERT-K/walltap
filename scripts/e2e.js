@@ -744,6 +744,22 @@ async function main() {
   const sAHidden = await r.json().catch(() => ({}));
   check((sAHidden.posts || []).some(p => p.id === searchHidden.id), "hidden post still searchable for other users");
 
+  console.log("\nExport (Phase 4)");
+  r = await fetch(`${BASE}/api/rooms/${room.room.id}/export?format=json`, { headers: auth(B) });
+  const exJson = await r.json().catch(() => ({}));
+  check(r.status === 200 && exJson.room && exJson.room.id === room.room.id, "member can export room JSON");
+  check(Array.isArray(exJson.messages) && exJson.messages.some(m => m.id === searchRoom.id), "export includes room messages");
+  check(!exJson.messages.some(m => m.id === searchDeleted.id), "export never includes deleted messages");
+  check(!exJson.messages.some(m => m.id === searchPublic.id), "export does not include public/other-room messages");
+  r = await fetch(`${BASE}/api/rooms/${room.room.id}/export?format=html`, { headers: auth(A) });
+  const exHtml = await r.text().catch(() => "");
+  check(r.status === 200 && exHtml.includes("Walltap export") && exHtml.includes(searchTerm), "member can export room HTML");
+  check(!exHtml.includes(`deleted ${searchTerm}`), "HTML export excludes deleted messages");
+  r = await fetch(`${BASE}/api/rooms/${room.room.id}/export?format=json`, { headers: auth(C) });
+  check(r.status === 404, "non-member cannot export room -> 404");
+  r = await fetch(`${BASE}/api/rooms/${room.room.id}/export?format=csv`, { headers: auth(A) });
+  check(r.status === 400, "invalid export format -> 400");
+
   console.log("\nGroup calls (LiveKit)");
   const groupRoomId = room.room && room.room.id;
   r = await fetch(`${BASE}/api/livekit/token`, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ roomId: groupRoomId }) });
