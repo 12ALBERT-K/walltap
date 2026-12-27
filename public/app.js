@@ -390,7 +390,7 @@ const refreshAttempts    = new Set();   // keys already refreshed once
 function watchAttachment(el, postId, file, attr) {
   const key = `${postId}:${file.filename}`;
   if (!attachmentWatchers.has(key)) attachmentWatchers.set(key, []);
-  attachmentWatchers.get(key).push({ el, attr });
+  attachmentWatchers.get(key).push({ el, attr, useThumb: !!(el.tagName === "IMG" && file.thumbUrl) });
 
   const recover = async (event) => {
     if (refreshAttempts.has(key)) return;
@@ -399,13 +399,14 @@ function watchAttachment(el, postId, file, attr) {
     if (!fresh) return;   // file row is gone, or the object is really missing
     refreshAttempts.add(key);
     const targets = attachmentWatchers.get(key) || [];
-    targets.forEach(({ el: node, attr: a }) => {
-      node.setAttribute(a, fresh);
+    targets.forEach(({ el: node, attr: a, useThumb }) => {
+      const next = (useThumb && fresh.thumbUrl) ? fresh.thumbUrl : fresh.url;
+      if (next) node.setAttribute(a, next);
       if (a === "src" && typeof node.load === "function") node.load();
     });
     if (event && event.type === "click") {
       event.preventDefault();
-      window.open(fresh, "_blank", "noopener");
+      window.open(fresh.url || fresh, "_blank", "noopener");
     }
   };
 
@@ -431,7 +432,9 @@ async function refreshAttachmentUrls(postIds) {
     });
     if (!res.ok) return out;
     const data = await parseJsonSafe(res);
-    (data.files || []).forEach(f => { if (f.url) out.set(f.filename, f.url); });
+    (data.files || []).forEach(f => {
+      if (f.url) out.set(f.filename, { url: f.url, thumbUrl: f.thumbUrl || "" });
+    });
   } catch (err) {
     console.error("refresh-files failed:", err);
   }
@@ -517,11 +520,13 @@ function createPostElement(post) {
         a.href = url; a.target = "_blank"; a.rel = "noopener";
         const img = document.createElement("img");
         img.classList.add("post-image");
-        img.src = url;
+        img.loading = "lazy";
+        img.src = (file.thumbUrl || url);
         img.alt = file.original;
         a.appendChild(img);
         bubble.appendChild(a);
         watchAttachment(img, post.id, file, "src");
+        watchAttachment(a, post.id, file, "href");
       } else if (mime.startsWith("audio/")) {
         const audio = document.createElement("audio");
         audio.classList.add("post-audio");

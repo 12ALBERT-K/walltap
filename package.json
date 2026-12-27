@@ -26,6 +26,7 @@
     "livekit-server-sdk": "^2.21.0",
     "multer": "^2.2.0",
     "pg": "^8.23.0",
+    "sharp": "^0.34.4",
     "web-push": "^4.0.0"
   },
   "devDependencies": {

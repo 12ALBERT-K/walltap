@@ -760,6 +760,21 @@ async function main() {
   r = await fetch(`${BASE}/api/rooms/${room.room.id}/export?format=csv`, { headers: auth(A) });
   check(r.status === 400, "invalid export format -> 400");
 
+  console.log("\nMedia previews (Phase 4)");
+  {
+    const sharp = require("sharp");
+    const imgBuf = await sharp({ create: { width: 32, height: 24, channels: 3, background: { r: 255, g: 0, b: 0 } } }).png().toBuffer();
+    const fd = new FormData();
+    fd.append("text", "thumb test " + STAMP);
+    fd.append("files", new Blob([imgBuf], { type: "image/png" }), "pic.png");
+    r = await fetch(`${BASE}/api/posts`, { method:"POST", headers: auth(A), body: fd });
+    const imgPost = await r.json().catch(() => ({}));
+    check(r.status === 201 && imgPost.files && imgPost.files[0] && typeof imgPost.files[0].thumbUrl === "string" && imgPost.files[0].thumbUrl.length > 0, "image upload returns thumbnail URL");
+    r = await fetch(`${BASE}/api/posts/refresh-files`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ ids:[imgPost.id] }) });
+    const refreshed = await r.json().catch(() => ({}));
+    check(r.status === 200 && refreshed.files && refreshed.files.some(f => f.thumbUrl && f.thumbUrl.includes("token=")), "refresh-files returns thumbnail URL");
+  }
+
   console.log("\nGroup calls (LiveKit)");
   const groupRoomId = room.room && room.room.id;
   r = await fetch(`${BASE}/api/livekit/token`, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ roomId: groupRoomId }) });

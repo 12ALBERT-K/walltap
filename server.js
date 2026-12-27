@@ -73,6 +73,7 @@ const CALL_LOG_ENABLED = flagEnabled("call_log", "CALL_LOG_ENABLED");
 // Phase 4 feature flags.
 const SEARCH_ENABLED = flagEnabled("search", "SEARCH_ENABLED");
 const EXPORT_ENABLED = flagEnabled("export_transcript", "EXPORT_TRANSCRIPT_ENABLED");
+const MEDIA_PREVIEWS_ENABLED = flagEnabled("media_previews", "MEDIA_PREVIEWS_ENABLED");
 // LiveKit group calls (room-scoped). Requires LIVEKIT_* env vars; never logged.
 const LIVEKIT_URL = String(process.env.LIVEKIT_URL || "").trim();
 const LIVEKIT_API_KEY = String(process.env.LIVEKIT_API_KEY || "").trim();
@@ -206,6 +207,7 @@ const SCHEMA_SQL = `
     PRIMARY KEY (post_id, user_id, emoji)
   );
   ALTER TABLE post_reactions ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+  ALTER TABLE post_files ADD COLUMN IF NOT EXISTS thumb_name TEXT;
   CREATE INDEX IF NOT EXISTS post_reactions_post_idx ON post_reactions(post_id);
   ALTER TABLE post_reactions ENABLE ROW LEVEL SECURITY;
   REVOKE ALL ON public.post_reactions FROM anon, authenticated;
@@ -668,7 +670,8 @@ app.get("/config.js", (req, res) => {
     `window.group_calls=${JSON.stringify(GROUP_CALLS_ENABLED)};` +
     `window.livekit_url=${JSON.stringify(GROUP_CALLS_ENABLED ? LIVEKIT_URL : "")};` +
     `window.search=${JSON.stringify(SEARCH_ENABLED)};` +
-    `window.export_transcript=${JSON.stringify(EXPORT_ENABLED)};`
+    `window.export_transcript=${JSON.stringify(EXPORT_ENABLED)};` +
+    `window.media_previews=${JSON.stringify(MEDIA_PREVIEWS_ENABLED)};`
   );
 });
 
@@ -958,6 +961,24 @@ function signUrl(name) {
     });
 }
 
+const THUMB_MAX = 400;
+const THUMB_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+async function makeImageThumbnail(buffer, mimetype) {
+  if (!MEDIA_PREVIEWS_ENABLED) return null;
+  if (!THUMB_IMAGE_MIMES.has(mimetype)) return null;
+  try {
+    const sharp = require("sharp");
+    const out = await sharp(buffer, { failOnError: false })
+      .rotate()
+      .resize({ width: THUMB_MAX, height: THUMB_MAX, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality: 72 })
+      .toBuffer();
+    return { buffer: out, mimetype: "image/jpeg", ext: ".jpg", size: out.length };
+  } catch (_) {
+    return null; // thumbnails never fail an upload
+  }
+}
+
 function isUuid(v) {
   return typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v);
 }
@@ -1086,6 +1107,7 @@ function canSeeReply(target, viewerRoomId) {
 
 async function rowToPost(row, files = [], extras = {}) {
   const urls = await Promise.all(files.map(f => signUrl(f.file_name)));
+  const thumbUrls = await Promise.all(files.map(f => f.thumb_name ? signUrl(f.thumb_name) : Promise.resolve("")));
   const r = extras.reactions && extras.reactions.get(row.id);
   let replyTo = null;
   if (row.reply_to && extras.replies) {
@@ -1111,7 +1133,8 @@ async function rowToPost(row, files = [], extras = {}) {
       original: f.file_original,
       size:     f.file_size,
       mimetype: f.file_mimetype,
-      url:      urls[i] || ""
+      url:      urls[i] || "",
+      thumbUrl: thumbUrls[i] || ""
     }))
   };
 }
@@ -1990,14 +2013,15 @@ app.post("/api/posts/refresh-files", refreshLimiter, requireAuth, asyncHandler(a
 
     const { data: fileRows, error: fileErr } = await supabase
       .from("post_files")
-      .select("post_id, file_name")
+      .select("post_id, file_name, thumb_name")
       .in("post_id", rows.map(r => r.id));
     if (fileErr) throw fileErr;
 
     const files = await Promise.all((fileRows || []).map(async f => ({
       post_id: f.post_id,
       filename: f.file_name,
-      url: await signUrl(f.file_name)
+      url: await signUrl(f.file_name),
+      thumbUrl: f.thumb_name ? await signUrl(f.thumb_name) : ""
     })));
     res.json({ files });
   } catch (err) {
@@ -2068,7 +2092,16 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
         .from(STORAGE_BUCKET)
         .upload(name, f.buffer, { contentType: f.mimetype, upsert: false });
       if (error) throw error;
-      uploaded.push({ name, original: f.originalname, size: f.size, mimetype: f.mimetype });
+      const item = { name, original: f.originalname, size: f.size, mimetype: f.mimetype, thumbName: null };
+      const thumb = await makeImageThumbnail(f.buffer, f.mimetype);
+      if (thumb) {
+        const thumbName = crypto.randomUUID() + thumb.ext;
+        const { error: tErr } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .upload(thumbName, thumb.buffer, { contentType: thumb.mimetype, upsert: false });
+        if (!tErr) item.thumbName = thumbName;
+      }
+      uploaded.push(item);
     }
 
     // 2. Insert the post row.
@@ -2092,7 +2125,8 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
           file_name:     u.name,
           file_original: u.original,
           file_size:     u.size,
-          file_mimetype: u.mimetype
+          file_mimetype: u.mimetype,
+          thumb_name:    u.thumbName || null
         }))
       );
       if (fileErr) throw fileErr;
@@ -2102,9 +2136,11 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       filename: u.name,
       original: u.original,
       size:     u.size,
-      mimetype: u.mimetype
+      mimetype: u.mimetype,
+      thumbName: u.thumbName || null
     }));
     const urls = await Promise.all(uploaded.map(u => signUrl(u.name)));
+    const thumbUrls = await Promise.all(uploaded.map(u => u.thumbName ? signUrl(u.thumbName) : Promise.resolve("")));
     const replies = await fetchReplyTargets([replyTo]);
     const replyTarget = replyTo ? replies.get(replyTo) : null;
 
@@ -2120,7 +2156,7 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       timestamp,
       reactions: [],
       myReactions: [],
-      files:     fileOuts.map((f, i) => ({ ...f, url: urls[i] || "" }))
+      files:     fileOuts.map((f, i) => ({ ...f, url: urls[i] || "", thumbUrl: thumbUrls[i] || "" }))
     };
 
     logEvent("message_sent", req.user.id, { text, file_count: files.length, id, room_id: roomId });
