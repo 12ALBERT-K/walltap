@@ -55,6 +55,9 @@
         sync: false
       - key: LIVEKIT_API_SECRET
         sync: false
+      # Phase 4 search
+      - key: search
+        value: "1"
       - key: REPORT_AUTO_HIDE_THRESHOLD
         value: "0"
       # Optional TURN relay for calls. Set these in the Render dashboard

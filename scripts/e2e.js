@@ -713,6 +713,37 @@ async function main() {
   const missedAfter = await r.json().catch(() => ({}));
   check(missedAfter.unread === 0, "missed badge clears after seen");
 
+  console.log("\nSearch (Phase 4)");
+  const searchTerm = `needle${STAMP}`;
+  const searchPublic = await (await fetch(`${BASE}/api/posts`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ text: `public ${searchTerm} here` }) })).json().catch(() => ({}));
+  const searchRoom = await (await fetch(`${BASE}/api/posts`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ text: `room ${searchTerm} here`, room: room.room.id }) })).json().catch(() => ({}));
+  const searchDeleted = await (await fetch(`${BASE}/api/posts`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ text: `deleted ${searchTerm} here` }) })).json().catch(() => ({}));
+  await fetch(`${BASE}/api/posts/${searchDeleted.id}`, { method:"DELETE", headers: auth(A) });
+  r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(searchTerm)}`, { headers: auth(A) });
+  const sA = await r.json().catch(() => ({}));
+  const sAIds = (sA.posts || []).map(p => p.id);
+  check(r.status === 200 && sAIds.includes(searchPublic.id) && sAIds.includes(searchRoom.id), "search returns matching public + member-room posts");
+  check(!sAIds.includes(searchDeleted.id), "search never returns deleted posts");
+  r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(searchTerm)}`, { headers: auth(C) });
+  const sC = await r.json().catch(() => ({}));
+  const sCIds = (sC.posts || []).map(p => p.id);
+  check(sCIds.includes(searchPublic.id) && !sCIds.includes(searchRoom.id), "search excludes other rooms for non-member");
+  r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(searchTerm)}&room=${encodeURIComponent(room.room.id)}`, { headers: auth(C) });
+  check(r.status === 404, "search room filter rejects non-member -> 404");
+  r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(searchTerm)}&room=${encodeURIComponent(room.room.id)}`, { headers: auth(B) });
+  const sRoom = await r.json().catch(() => ({}));
+  check(r.status === 200 && (sRoom.posts || []).every(p => p.roomId === room.room.id), "room-scoped search returns only that room");
+  r = await fetch(`${BASE}/api/search?q=a`, { headers: auth(A) });
+  check(r.status === 400, "search min length enforced -> 400");
+  const searchHidden = await (await fetch(`${BASE}/api/posts`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ text: `hidden ${searchTerm} here` }) })).json().catch(() => ({}));
+  await fetch(`${BASE}/api/posts/${searchHidden.id}/hide`, { method:"POST", headers: auth(B) });
+  r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(searchTerm)}`, { headers: auth(B) });
+  const sBHidden = await r.json().catch(() => ({}));
+  check(!(sBHidden.posts || []).some(p => p.id === searchHidden.id), "search excludes hidden post for hiding user");
+  r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(searchTerm)}`, { headers: auth(A) });
+  const sAHidden = await r.json().catch(() => ({}));
+  check((sAHidden.posts || []).some(p => p.id === searchHidden.id), "hidden post still searchable for other users");
+
   console.log("\nGroup calls (LiveKit)");
   const groupRoomId = room.room && room.room.id;
   r = await fetch(`${BASE}/api/livekit/token`, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ roomId: groupRoomId }) });

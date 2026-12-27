@@ -116,6 +116,7 @@ Schema is applied to your Supabase project automatically on boot
 | `LIVEKIT_URL` | LiveKit server URL (e.g. `wss://...livekit.cloud`); required for group calls |
 | `LIVEKIT_API_KEY` | LiveKit API key; required for group calls |
 | `LIVEKIT_API_SECRET` | LiveKit API secret; required for group calls |
+| `search` | default `1`; server-side FTS search (public + member rooms, no deleted/hidden) |
 | `REPORT_AUTO_HIDE_THRESHOLD` | default `0` (off); when `N>0`, a post is auto-hidden after `N` distinct pending reports |
 
 After first boot, confirm the log shows `Schema → ensured` and

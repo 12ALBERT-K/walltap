@@ -70,6 +70,8 @@ const RECEIPTS_ENABLED = flagEnabled("receipts", "RECEIPTS_ENABLED");
 const VOICE_NOTES_ENABLED = flagEnabled("voice_notes", "VOICE_NOTES_ENABLED");
 // Phase 3 feature flag: 1:1 call log / missed-call header UI.
 const CALL_LOG_ENABLED = flagEnabled("call_log", "CALL_LOG_ENABLED");
+// Phase 4 feature flags.
+const SEARCH_ENABLED = flagEnabled("search", "SEARCH_ENABLED");
 // LiveKit group calls (room-scoped). Requires LIVEKIT_* env vars; never logged.
 const LIVEKIT_URL = String(process.env.LIVEKIT_URL || "").trim();
 const LIVEKIT_API_KEY = String(process.env.LIVEKIT_API_KEY || "").trim();
@@ -102,6 +104,16 @@ const supabase = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
       auth: { persistSession: false, autoRefreshToken: false }
     })
   : null;
+
+let dbPool = null;
+function getDbPool() {
+  if (!DATABASE_URL) return null;
+  if (dbPool) return dbPool;
+  const ssl = DATABASE_URL.includes("sslmode=") ? undefined : { rejectUnauthorized: false };
+  dbPool = new Pool({ connectionString: DATABASE_URL, ssl, max: 3, idleTimeoutMillis: 30000 });
+  dbPool.on("error", (err) => console.error("pg pool error:", err.message));
+  return dbPool;
+}
 
 let ready = false;
 
@@ -179,6 +191,11 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS posts_public_ts_idx ON posts(timestamp DESC) WHERE room_id IS NULL AND deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS posts_ts_idx ON posts(timestamp DESC);
   CREATE INDEX IF NOT EXISTS posts_reply_to_idx ON posts(reply_to) WHERE reply_to IS NOT NULL;
+
+  -- Phase 4 search: generated FTS vector over post text (server-side only).
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS search_tsv tsvector
+    GENERATED ALWAYS AS (to_tsvector('simple', coalesce(text, ''))) STORED;
+  CREATE INDEX IF NOT EXISTS posts_search_tsv_idx ON posts USING GIN (search_tsv);
 
   CREATE TABLE IF NOT EXISTS post_reactions (
     post_id    text NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -648,7 +665,8 @@ app.get("/config.js", (req, res) => {
     `window.voice_notes=${JSON.stringify(VOICE_NOTES_ENABLED)};` +
     `window.call_log=${JSON.stringify(CALL_LOG_ENABLED)};` +
     `window.group_calls=${JSON.stringify(GROUP_CALLS_ENABLED)};` +
-    `window.livekit_url=${JSON.stringify(GROUP_CALLS_ENABLED ? LIVEKIT_URL : "")};`
+    `window.livekit_url=${JSON.stringify(GROUP_CALLS_ENABLED ? LIVEKIT_URL : "")};` +
+    `window.search=${JSON.stringify(SEARCH_ENABLED)};`
   );
 });
 
@@ -1358,6 +1376,67 @@ app.get("/api/calls/events/:id", callEventLimiter, requireAuth, asyncHandler(asy
   }
 }));
 
+
+// -- Search (Phase 4) --------------------------------------------------------
+// Server-side FTS only. Scoped to public board + caller's rooms. Never returns
+// deleted or hidden messages. No query text in logs.
+const searchLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
+app.get("/api/search", searchLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!SEARCH_ENABLED) return res.status(404).json({ error: "Not found." });
+  const q = String(req.query.q || "").trim().slice(0, 120);
+  if (q.length < 2) return res.status(400).json({ error: "Search query must be at least 2 characters." });
+  const roomId = req.query.room ? String(req.query.room) : null;
+  const limit = Math.min(30, Math.max(1, Number(req.query.limit) || 20));
+  const offset = Math.min(500, Math.max(0, Number(req.query.offset) || 0));
+
+  if (roomId) {
+    if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
+    const member = await membershipOf(roomId, req.user.id);
+    if (!member) return res.status(404).json({ error: "Not found." });
+  }
+
+  const pool = getDbPool();
+  if (!pool) return res.status(503).json({ error: "Search is unavailable." });
+
+  const params = [q, req.user.id, limit, offset];
+  let scope = `(p.room_id IS NULL
+      OR EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = p.room_id AND m.user_id = $2))`;
+  if (roomId) {
+    params.push(roomId);
+    scope = `p.room_id = $5`;
+  }
+  const where = `p.deleted_at IS NULL
+    AND p.search_tsv @@ websearch_to_tsquery('simple', $1)
+    AND NOT EXISTS (SELECT 1 FROM post_hidden h WHERE h.post_id = p.id AND h.user_id = $2)
+    AND ${scope}`;
+
+  const sql = `
+    SELECT p.id, p.author_id, p.author, p.text, p.timestamp, p.room_id, p.reply_to, p.edited_at,
+           ts_rank_cd(p.search_tsv, websearch_to_tsquery('simple', $1)) AS rank
+    FROM posts p
+    WHERE ${where}
+    ORDER BY rank DESC, p.timestamp DESC
+    LIMIT $3 OFFSET $4`;
+  try {
+    const { rows } = await pool.query(sql, params);
+    const postIds = rows.map(r => r.id);
+    const filesByPost = await fetchFilesByPost(postIds);
+    const reactionsByPost = await fetchReactionsByPost(postIds, req.user.id);
+    const replyTargets = await fetchReplyTargets(rows.map(r => r.reply_to).filter(Boolean));
+    const posts = await Promise.all(rows.map(r => rowToPost({
+      id: r.id, author_id: r.author_id, author: r.author, text: r.text, timestamp: Number(r.timestamp),
+      room_id: r.room_id, reply_to: r.reply_to, edited_at: r.edited_at
+    }, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies: replyTargets })));
+
+    logEvent("search_used", req.user.id, { scope: roomId ? "room" : "all", results: posts.length });
+    res.json({ posts, q, limit, offset });
+  } catch (err) {
+    // Bad tsquery syntax or transient DB error: no query text in logs.
+    if (err && err.code === "42601") return res.status(400).json({ error: "Invalid search query." });
+    console.error("GET /api/search failed:", err.message);
+    return res.status(500).json({ error: "Search failed." });
+  }
+}));
 
 // -- LiveKit group calls (room-scoped) ---------------------------------------
 // Token minting only; LiveKit handles media. Credentials never logged.

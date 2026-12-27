@@ -176,6 +176,13 @@ const callLocalVideo  = document.getElementById("call-local-video");
 const callRemoteVideo = document.getElementById("call-remote-video");
 const callPeerNameEl  = document.getElementById("call-peer-name");
 const callStateEl     = document.getElementById("call-state");
+const searchBtn       = document.getElementById("search-btn");
+const searchOverlay    = document.getElementById("search-overlay");
+const searchInput      = document.getElementById("search-input");
+const searchRun        = document.getElementById("search-run");
+const searchClose      = document.getElementById("search-close");
+const searchStatus     = document.getElementById("search-status");
+const searchResults    = document.getElementById("search-results");
 const callLogBtn      = document.getElementById("call-log-btn");
 const callLogBadge    = document.getElementById("call-log-badge");
 const callLogOverlay  = document.getElementById("call-log-overlay");
@@ -735,6 +742,7 @@ const VOICE_NOTES_ON = window.voice_notes !== false;
 const CALL_LOG_ON = window.call_log !== false;
 const GROUP_CALLS_ON = window.group_calls === true;
 const LIVEKIT_URL = typeof window.livekit_url === "string" ? window.livekit_url : "";
+const SEARCH_ON = window.search !== false;
 const MENU_REACTIONS = ["👍","❤️","😂","😮","😢","🔥"];
 const MENU_MORE_REACTIONS = ["👍","👎","❤️","🧡","💛","💚","💙","💜","😂","😍","😮","😢","😡","🔥","🎉","👏","🙏","💯","✨","🚀","😭","🥳","🤔","👀"];
 let menuState = { post: null, section: null, trigger: null, anchorRect: null };
@@ -3215,6 +3223,7 @@ function enterApp() {
   connectRealtime();
   connectCalls();
   loadIceServers().catch(() => {});
+  if (SEARCH_ON && searchBtn) searchBtn.style.display = "";
   if (CALL_LOG_ON && callLogBtn) callLogBtn.style.display = "";
   loadMissedCalls().catch(() => {});
   handlePendingCallPush().catch(() => {});
@@ -3225,6 +3234,7 @@ function enterApp() {
 
 function showSignInOverlay() {
   if (notifyBtn) notifyBtn.style.display = "none";
+  if (searchBtn) searchBtn.style.display = "none";
   if (callLogBtn) callLogBtn.style.display = "none";
   closeCallLog();
   authOverlay.classList.remove("hidden");
@@ -3524,6 +3534,11 @@ function initNotifications() {
   fillQuietHourSelects();
   if (notifyBtn) notifyBtn.addEventListener("click", openNotifyModal);
   if (notifyClose) notifyClose.addEventListener("click", closeNotifyModal);
+  if (searchBtn) searchBtn.addEventListener("click", openSearch);
+  if (searchClose) searchClose.addEventListener("click", closeSearch);
+  if (searchRun) searchRun.addEventListener("click", () => { runSearch().catch(() => {}); });
+  if (searchInput) searchInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); runSearch().catch(() => {}); } });
+  if (searchOverlay) searchOverlay.addEventListener("click", (e) => { if (e.target === searchOverlay) closeSearch(); });
   if (callLogBtn) callLogBtn.addEventListener("click", openCallLog);
   if (callLogClose) callLogClose.addEventListener("click", closeCallLog);
   if (callLogOverlay) callLogOverlay.addEventListener("click", (e) => { if (e.target === callLogOverlay) closeCallLog(); });
@@ -4565,6 +4580,58 @@ function closeCallLog() {
   if (callLogOverlay) {
     callLogOverlay.style.display = "none";
     callLogOverlay.setAttribute("aria-hidden", "true");
+  }
+}
+
+// ── Search (Phase 4) ─────────────────────────────────────────
+let searchOpen = false;
+function openSearch() {
+  if (!SEARCH_ON || !searchOverlay) return;
+  searchOpen = true;
+  searchOverlay.style.display = "flex";
+  searchOverlay.setAttribute("aria-hidden", "false");
+  if (searchStatus) searchStatus.textContent = "";
+  if (searchInput) { searchInput.focus(); searchInput.select(); }
+}
+function closeSearch() {
+  searchOpen = false;
+  if (searchOverlay) { searchOverlay.style.display = "none"; searchOverlay.setAttribute("aria-hidden", "true"); }
+}
+async function runSearch() {
+  if (!SEARCH_ON) return;
+  const q = String(searchInput ? searchInput.value : "").trim();
+  if (q.length < 2) { if (searchStatus) searchStatus.textContent = "Enter at least 2 characters."; return; }
+  if (searchStatus) searchStatus.textContent = "Searching…";
+  if (searchResults) searchResults.textContent = "";
+  try {
+    const roomParam = currentRoomId ? `&room=${encodeURIComponent(currentRoomId)}` : "";
+    const res = await apiFetch(`/api/search?q=${encodeURIComponent(q)}&limit=20&offset=0${roomParam}`);
+    const data = await parseJsonSafe(res).catch(() => ({}));
+    if (!res.ok) { if (searchStatus) searchStatus.textContent = (data && data.error) || "Search failed."; return; }
+    const posts = Array.isArray(data.posts) ? data.posts : [];
+    if (searchStatus) searchStatus.textContent = posts.length ? `${posts.length} result${posts.length === 1 ? "" : "s"}` : "No results.";
+    if (!searchResults) return;
+    searchResults.textContent = "";
+    for (const p of posts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "call-log-item";
+      const label = document.createElement("span");
+      label.textContent = `${p.author || "user"}: ${(p.text || "(attachment)").slice(0, 120)}`;
+      const when = document.createElement("span");
+      when.className = "call-log-when";
+      when.textContent = p.timestamp ? new Date(Number(p.timestamp)).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+      btn.appendChild(label);
+      btn.appendChild(when);
+      btn.addEventListener("click", async () => {
+        closeSearch();
+        if (p.roomId && p.roomId !== currentRoomId) await switchRoom(p.roomId);
+        else if (!p.roomId && currentRoomId) await switchRoom(null);
+      });
+      searchResults.appendChild(btn);
+    }
+  } catch (_) {
+    if (searchStatus) searchStatus.textContent = "Search failed.";
   }
 }
 
