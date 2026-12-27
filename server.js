@@ -77,6 +77,7 @@ const EXPORT_ENABLED = flagEnabled("export_transcript", "EXPORT_TRANSCRIPT_ENABL
 const MEDIA_PREVIEWS_ENABLED = flagEnabled("media_previews", "MEDIA_PREVIEWS_ENABLED");
 const BOTS_ENABLED = flagEnabled("bots", "BOTS_ENABLED"); // default off (risky)
 const ADMIN_MODERATION_ENABLED = flagEnabled("admin_moderation", "ADMIN_MODERATION_ENABLED");
+const SECRET_ROOMS_ENABLED = flagEnabled("secret_rooms", "SECRET_ROOMS_ENABLED"); // default off
 // LiveKit group calls (room-scoped). Requires LIVEKIT_* env vars; never logged.
 const LIVEKIT_URL = String(process.env.LIVEKIT_URL || "").trim();
 const LIVEKIT_API_KEY = String(process.env.LIVEKIT_API_KEY || "").trim();
@@ -255,8 +256,48 @@ const SCHEMA_SQL = `
   );
   ALTER TABLE post_reactions ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
   ALTER TABLE post_files ADD COLUMN IF NOT EXISTS thumb_name TEXT;
+
+  CREATE TABLE IF NOT EXISTS user_device_keys (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    device_id   text NOT NULL,
+    public_jwk  jsonb NOT NULL,
+    key_type    text NOT NULL DEFAULT 'ecdh-p256',
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    revoked_at  timestamptz,
+    UNIQUE (user_id, device_id)
+  );
+  CREATE INDEX IF NOT EXISTS user_device_keys_user_idx ON user_device_keys(user_id);
+  ALTER TABLE user_device_keys ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.user_device_keys FROM anon, authenticated;
+
+  CREATE TABLE IF NOT EXISTS room_key_wraps (
+    id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    room_id             uuid NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    key_id              text NOT NULL,
+    recipient_user_id   uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    recipient_device_id text NOT NULL,
+    ephemeral_pub_jwk   jsonb NOT NULL,
+    wrapped_key         text NOT NULL,
+    wrap_iv             text NOT NULL,
+    sender_device_id    text,
+    created_at          timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (room_id, key_id, recipient_user_id, recipient_device_id)
+  );
+  ALTER TABLE room_key_wraps ADD COLUMN IF NOT EXISTS ephemeral_pub_jwk jsonb;
+  CREATE INDEX IF NOT EXISTS room_key_wraps_room_idx ON room_key_wraps(room_id);
+  CREATE INDEX IF NOT EXISTS room_key_wraps_recipient_idx ON room_key_wraps(recipient_user_id, room_id);
+  ALTER TABLE room_key_wraps ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.room_key_wraps FROM anon, authenticated;
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS is_bot boolean NOT NULL DEFAULT false;
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS bot_name text;
+  -- Phase 5 (opt-in E2EE secret rooms). Ciphertext only; server never stores plaintext keys.
+  ALTER TABLE rooms ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal';
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS encrypted boolean NOT NULL DEFAULT false;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS ciphertext text;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS nonce text;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS key_id text;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS enc_version integer;
   CREATE INDEX IF NOT EXISTS post_reactions_post_idx ON post_reactions(post_id);
   ALTER TABLE post_reactions ENABLE ROW LEVEL SECURITY;
   REVOKE ALL ON public.post_reactions FROM anon, authenticated;
@@ -721,7 +762,8 @@ app.get("/config.js", (req, res) => {
     `window.search=${JSON.stringify(SEARCH_ENABLED)};` +
     `window.export_transcript=${JSON.stringify(EXPORT_ENABLED)};` +
     `window.media_previews=${JSON.stringify(MEDIA_PREVIEWS_ENABLED)};` +
-    `window.bots=${JSON.stringify(BOTS_ENABLED)};`
+    `window.bots=${JSON.stringify(BOTS_ENABLED)};` +
+    `window.secret_rooms=${JSON.stringify(SECRET_ROOMS_ENABLED)};`
   );
 });
 
@@ -1069,7 +1111,7 @@ async function membershipOf(roomId, userId) {
     .eq("room_id", roomId).eq("user_id", userId).maybeSingle();
   if (error || !m) return null;
   const { data: room } = await supabase
-    .from("rooms").select("id, name, owner_id, invite_code")
+    .from("rooms").select("id, name, owner_id, invite_code, mode")
     .eq("id", roomId).is("deleted_at", null).maybeSingle();
   if (!room) return null;
   return { ...m, room };
@@ -1187,7 +1229,12 @@ async function rowToPost(row, files = [], extras = {}) {
       mimetype: f.file_mimetype,
       url:      urls[i] || "",
       thumbUrl: thumbUrls[i] || ""
-    }))
+    })),
+    encrypted: !!row.encrypted,
+    ciphertext: row.ciphertext || null,
+    nonce: row.nonce || null,
+    keyId: row.key_id || null,
+    encVersion: row.enc_version || null
   };
 }
 
@@ -1498,6 +1545,7 @@ app.get("/api/search", searchLimiter, requireAuth, asyncHandler(async (req, res)
 
   const sql = `
     SELECT p.id, p.author_id, p.author, p.text, p.timestamp, p.room_id, p.reply_to, p.edited_at, p.is_bot, p.bot_name,
+           p.encrypted, p.ciphertext, p.nonce, p.key_id, p.enc_version,
            ts_rank_cd(p.search_tsv, websearch_to_tsquery('simple', $1)) AS rank
     FROM posts p
     WHERE ${where}
@@ -1511,7 +1559,8 @@ app.get("/api/search", searchLimiter, requireAuth, asyncHandler(async (req, res)
     const replyTargets = await fetchReplyTargets(rows.map(r => r.reply_to).filter(Boolean));
     const posts = await Promise.all(rows.map(r => rowToPost({
       id: r.id, author_id: r.author_id, author: r.author, text: r.text, timestamp: Number(r.timestamp),
-      room_id: r.room_id, reply_to: r.reply_to, edited_at: r.edited_at, is_bot: r.is_bot, bot_name: r.bot_name
+      room_id: r.room_id, reply_to: r.reply_to, edited_at: r.edited_at, is_bot: r.is_bot, bot_name: r.bot_name,
+      encrypted: r.encrypted, ciphertext: r.ciphertext, nonce: r.nonce, key_id: r.key_id, enc_version: r.enc_version
     }, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies: replyTargets })));
 
     logEvent("search_used", req.user.id, { scope: roomId ? "room" : "all", results: posts.length });
@@ -1537,8 +1586,9 @@ app.get("/api/rooms/:id/export", exportLimiter, requireAuth, asyncHandler(async 
   if (format !== "json" && format !== "html") return res.status(400).json({ error: "Invalid format." });
   const limit = 1000;
 
-  const { data: room } = await supabase.from("rooms").select("id,name").eq("id", roomId).is("deleted_at", null).maybeSingle();
+  const { data: room } = await supabase.from("rooms").select("id,name,mode").eq("id", roomId).is("deleted_at", null).maybeSingle();
   if (!room) return res.status(404).json({ error: "Not found." });
+  if (room.mode === "secret") return res.status(409).json({ error: "Export is not available for secret rooms." });
 
   const { data: rows, error } = await supabase
     .from("posts").select("id, author, author_id, text, timestamp, edited_at")
@@ -1598,6 +1648,7 @@ app.post("/api/rooms/:id/bots", botCreateLimiter, requireAuth, asyncHandler(asyn
   if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
   const authz = await requireRoomOwner(req.params.id, req.user.id);
   if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  if (authz.room.mode === "secret") return res.status(409).json({ error: "Bots are not available in secret rooms." });
   const name = safeBotName(req.body && req.body.name);
   const secret = makeSecret("wbt_");
   const secretHash = hashSecret(secret);
@@ -1648,8 +1699,9 @@ app.post("/api/bots/:botId/inbound", botInboundLimiter, asyncHandler(async (req,
 
   const text = String((req.body && req.body.text) || "").trim().slice(0, 500);
   if (!text) return res.status(400).json({ error: "Text is required." });
-  const { data: room } = await supabase.from("rooms").select("id,name").eq("id", bot.room_id).is("deleted_at", null).maybeSingle();
+  const { data: room } = await supabase.from("rooms").select("id,name,mode").eq("id", bot.room_id).is("deleted_at", null).maybeSingle();
   if (!room) return res.status(404).json({ error: "Not found." });
+  if (room.mode === "secret") return res.status(409).json({ error: "Bots are not available in secret rooms." });
 
   const id = crypto.randomUUID();
   const timestamp = Date.now();
@@ -1702,6 +1754,7 @@ app.post("/api/rooms/:id/webhooks", botCreateLimiter, requireAuth, asyncHandler(
   if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
   const authz = await requireRoomOwner(req.params.id, req.user.id);
   if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  if (authz.room.mode === "secret") return res.status(409).json({ error: "Webhooks are not available in secret rooms." });
   const url = String((req.body && req.body.url) || "").trim();
   try { await ssrf.assertSafeWebhookUrl(url); } catch (e) { return res.status(400).json({ error: "Invalid webhook URL." }); }
   const { count } = await supabase.from("room_webhooks").select("id", { count: "exact", head: true }).eq("room_id", req.params.id);
@@ -1748,6 +1801,94 @@ app.get("/api/rooms/:id/webhooks/:webhookId/deliveries", botCreateLimiter, requi
   res.json({ deliveries: data || [] });
 }));
 
+// -- E2EE secret rooms (Phase 5 MVP, opt-in) --------------------------------
+// Server stores only public keys + wrapped room keys + ciphertext envelopes.
+// No private keys, no plaintext room keys, no plaintext message content.
+const e2eeLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
+
+app.post("/api/e2ee/keys", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
+  const deviceId = String((req.body && req.body.deviceId) || "").trim().slice(0, 120);
+  const publicJwk = (req.body && req.body.publicJwk) || null;
+  const keyType = String((req.body && req.body.keyType) || "ecdh-p256").slice(0, 40);
+  if (!deviceId || !publicJwk || typeof publicJwk !== "object") return res.status(400).json({ error: "Invalid key payload." });
+  if (JSON.stringify(publicJwk).length > 8000) return res.status(400).json({ error: "Invalid key payload." });
+  const { error } = await supabase.from("user_device_keys").upsert({
+    user_id: req.user.id, device_id: deviceId, public_jwk: publicJwk, key_type: keyType, revoked_at: null
+  }, { onConflict: "user_id,device_id" });
+  if (error) return res.status(500).json({ error: "Failed to store key." });
+  res.json({ ok: true });
+}));
+
+app.get("/api/rooms/:id/member-keys", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
+  const roomId = req.params.id;
+  if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
+  const member = await membershipOf(roomId, req.user.id);
+  if (!member) return res.status(404).json({ error: "Not found." });
+  const { data: members } = await supabase.from("room_members").select("user_id").eq("room_id", roomId);
+  const ids = (members || []).map(m => m.user_id);
+  if (!ids.length) return res.json({ keys: [] });
+  const { data: keys, error } = await supabase.from("user_device_keys")
+    .select("user_id, device_id, public_jwk, key_type")
+    .in("user_id", ids).is("revoked_at", null).limit(200);
+  if (error) return res.status(500).json({ error: "Failed to load keys." });
+  res.json({ keys: keys || [] });
+}));
+
+app.post("/api/rooms/:id/keys", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
+  const roomId = req.params.id;
+  if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
+  const member = await membershipOf(roomId, req.user.id);
+  if (!member) return res.status(404).json({ error: "Not found." });
+  const wraps = Array.isArray(req.body && req.body.wraps) ? req.body.wraps.slice(0, 200) : [];
+  if (!wraps.length) return res.status(400).json({ error: "No key wraps provided." });
+  const rows = [];
+  for (const w of wraps) {
+    const keyId = String(w.keyId || "").slice(0, 120);
+    const recipientUserId = String(w.recipientUserId || "");
+    const recipientDeviceId = String(w.recipientDeviceId || "").slice(0, 120);
+    const wrappedKey = String(w.wrappedKey || "");
+    const wrapIv = String(w.wrapIv || "");
+    const ephemeralPubJwk = w.ephemeralPubJwk;
+    if (!keyId || !UUID_RE.test(recipientUserId) || !recipientDeviceId || !wrappedKey || !wrapIv || !ephemeralPubJwk || typeof ephemeralPubJwk !== "object") {
+      return res.status(400).json({ error: "Invalid key wrap." });
+    }
+    if (wrappedKey.length > 20000 || wrapIv.length > 500 || JSON.stringify(ephemeralPubJwk).length > 8000) {
+      return res.status(400).json({ error: "Invalid key wrap." });
+    }
+    // Only allow wrapping for current room members.
+    const targetMember = await membershipOf(roomId, recipientUserId);
+    if (!targetMember) return res.status(404).json({ error: "Not found." });
+    rows.push({
+      room_id: roomId, key_id: keyId, recipient_user_id: recipientUserId, recipient_device_id: recipientDeviceId,
+      ephemeral_pub_jwk: ephemeralPubJwk, wrapped_key: wrappedKey, wrap_iv: wrapIv,
+      sender_device_id: String((req.body && req.body.senderDeviceId) || "").slice(0, 120) || null
+    });
+  }
+  const { error } = await supabase.from("room_key_wraps").upsert(rows, { onConflict: "room_id,key_id,recipient_user_id,recipient_device_id" });
+  if (error) return res.status(500).json({ error: "Failed to store key wraps." });
+  res.json({ ok: true, count: rows.length });
+}));
+
+app.get("/api/rooms/:id/keys", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
+  const roomId = req.params.id;
+  if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
+  const member = await membershipOf(roomId, req.user.id);
+  if (!member) return res.status(404).json({ error: "Not found." });
+  const deviceId = String(req.query.deviceId || "").slice(0, 120);
+  let q = supabase.from("room_key_wraps")
+    .select("key_id, recipient_device_id, ephemeral_pub_jwk, wrapped_key, wrap_iv, sender_device_id, created_at")
+    .eq("room_id", roomId).eq("recipient_user_id", req.user.id)
+    .order("created_at", { ascending: false }).limit(50);
+  if (deviceId) q = q.eq("recipient_device_id", deviceId);
+  const { data, error } = await q;
+  if (error) return res.status(500).json({ error: "Failed to load keys." });
+  res.json({ wraps: data || [] });
+}));
+
 // -- LiveKit group calls (room-scoped) ---------------------------------------
 // Token minting only; LiveKit handles media. Credentials never logged.
 const livekitTokenLimiter = rateLimit({ windowMs: 60 * 1000, max: 20 });
@@ -1792,7 +1933,8 @@ async function roomSummary(roomRow, member, userId) {
     inviteCode: roomRow.invite_code,
     unread: Math.min(count || 0, 99),
     mutedUntil: member.muted_until || null,
-    muted
+    muted,
+    mode: roomRow.mode || "normal"
   };
 }
 
@@ -1802,7 +1944,7 @@ app.get("/api/rooms", getLimiter, requireAuth, asyncHandler(async (req, res) => 
   if (error) return res.status(500).json({ error: "Could not load rooms." });
   if (!mem || !mem.length) return res.json({ rooms: [] });
   const { data: rooms, error: rErr } = await supabase
-    .from("rooms").select("id, name, owner_id, invite_code, created_at")
+    .from("rooms").select("id, name, owner_id, invite_code, created_at, mode")
     .in("id", mem.map(m => m.room_id)).is("deleted_at", null);
   if (rErr) return res.status(500).json({ error: "Could not load rooms." });
   const byId = new Map(mem.map(m => [m.room_id, m]));
@@ -1813,6 +1955,8 @@ app.get("/api/rooms", getLimiter, requireAuth, asyncHandler(async (req, res) => 
 
 app.post("/api/rooms", roomLimiter, requireAuth, asyncHandler(async (req, res) => {
   const name = cleanRoomName((req.body || {}).name);
+  const mode = String((req.body || {}).mode || "normal") === "secret" ? "secret" : "normal";
+  if (mode === "secret" && !SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
   if (name.length < 2 || name.length > 40) {
     return res.status(400).json({ error: "Room name must be 2-40 characters." });
   }
@@ -1824,7 +1968,7 @@ app.post("/api/rooms", roomLimiter, requireAuth, asyncHandler(async (req, res) =
   let room = null;
   for (let i = 0; i < 5 && !room; i++) {
     const { data, error } = await supabase
-      .from("rooms").insert({ name, owner_id: req.user.id, invite_code: newInviteCode() }).select().single();
+      .from("rooms").insert({ name, owner_id: req.user.id, invite_code: newInviteCode(), mode }).select().single();
     if (!error) room = data;
     else if (error.code !== "23505") return res.status(500).json({ error: "Could not create the room." });
   }
@@ -1835,8 +1979,8 @@ app.post("/api/rooms", roomLimiter, requireAuth, asyncHandler(async (req, res) =
     await supabase.from("rooms").delete().eq("id", room.id);
     return res.status(500).json({ error: "Could not create the room." });
   }
-  logEvent("room_created", req.user.id, { room_id: room.id });
-  res.status(201).json({ room: { id: room.id, name: room.name, role: "owner", inviteCode: room.invite_code, unread: 0 } });
+  logEvent("room_created", req.user.id, { room_id: room.id, mode });
+  res.status(201).json({ room: { id: room.id, name: room.name, role: "owner", inviteCode: room.invite_code, unread: 0, mode: room.mode || "normal" } });
 }));
 
 app.post("/api/rooms/join", joinLimiter, requireAuth, asyncHandler(async (req, res) => {
@@ -2262,20 +2406,37 @@ app.post("/api/posts/refresh-files", refreshLimiter, requireAuth, asyncHandler(a
 
 // ── POST /api/posts ───────────────────────────────────────────
 app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES), asyncHandler(async (req, res) => {
-  const text  = (req.body.text || "").trim();
+  let text  = (req.body.text || "").trim();
   const files = req.files || [];
   const roomId = (req.body.room ? String(req.body.room) : (req.query.room ? String(req.query.room) : null));
   let roomName = null;
+  let isSecretRoom = false;
   if (roomId) {
     const m = await membershipOf(roomId, req.user.id);
     if (!m) return res.status(404).json({ error: "Room not found." });
     roomName = m.room.name;
+    isSecretRoom = m.room.mode === "secret";
   }
 
-  if (!text && files.length === 0) {
+  // E2EE secret-room envelope (MVP): ciphertext only, no plaintext on server.
+  let encPayload = null;
+  if (isSecretRoom) {
+    if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
+    if (files.length > 0) return res.status(400).json({ error: "Encrypted attachments are not supported yet in secret rooms." });
+    const ciphertext = String(req.body.ciphertext || "");
+    const nonce = String(req.body.nonce || "");
+    const keyId = String(req.body.key_id || req.body.keyId || "").slice(0, 120);
+    const encVersion = Number(req.body.enc_version || req.body.encVersion || 1);
+    if (!ciphertext || !nonce || !keyId) return res.status(400).json({ error: "Encrypted message payload is required." });
+    if (ciphertext.length > 20000 || nonce.length > 500) return res.status(400).json({ error: "Encrypted message payload is too large." });
+    encPayload = { ciphertext, nonce, key_id: keyId, enc_version: Number.isFinite(encVersion) ? encVersion : 1 };
+    text = ""; // never store plaintext
+  }
+
+  if (!encPayload && !text && files.length === 0) {
     return res.status(400).json({ error: "Post text or a file is required." });
   }
-  if (text.length > 500) {
+  if (!encPayload && text.length > 500) {
     return res.status(400).json({ error: "Post text must be 500 characters or fewer." });
   }
 
@@ -2342,7 +2503,12 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       author_id: req.user.id,
       room_id:   roomId,
       reply_to:  replyTo || null,
-      timestamp
+      timestamp,
+      encrypted:   !!encPayload,
+      ciphertext:  encPayload ? encPayload.ciphertext : null,
+      nonce:       encPayload ? encPayload.nonce : null,
+      key_id:      encPayload ? encPayload.key_id : null,
+      enc_version: encPayload ? encPayload.enc_version : null
     });
     if (postErr) throw postErr;
     insertedPost = true;
@@ -2386,10 +2552,15 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
       timestamp,
       reactions: [],
       myReactions: [],
-      files:     fileOuts.map((f, i) => ({ ...f, url: urls[i] || "", thumbUrl: thumbUrls[i] || "" }))
+      files:     fileOuts.map((f, i) => ({ ...f, url: urls[i] || "", thumbUrl: thumbUrls[i] || "" })),
+      encrypted: !!encPayload,
+      ciphertext: encPayload ? encPayload.ciphertext : null,
+      nonce: encPayload ? encPayload.nonce : null,
+      keyId: encPayload ? encPayload.key_id : null,
+      encVersion: encPayload ? encPayload.enc_version : null
     };
 
-    logEvent("message_sent", req.user.id, { text, file_count: files.length, id, room_id: roomId });
+    logEvent("message_sent", req.user.id, { file_count: files.length, id, room_id: roomId, has_text: !!text });
     if (files.length) {
       logEvent("file_uploaded", req.user.id, { id, file_count: files.length });
     }

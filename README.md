@@ -120,6 +120,7 @@ Schema is applied to your Supabase project automatically on boot
 | `export_transcript` | default `1`; member-only room transcript export (JSON/HTML), no deleted messages |
 | `media_previews` | default `1`; image thumbnails on upload + inline image/video playback |
 | `bots` | default `0`; owner-configured room bots/inbound webhooks + signed outbound webhooks (SSRF-protected) |
+| `secret_rooms` | default `0`; experimental opt-in E2EE secret rooms (MVP). See `docs/E2E-RFC.md`. |
 | `REPORT_AUTO_HIDE_THRESHOLD` | default `0` (off); when `N>0`, a post is auto-hidden after `N` distinct pending reports |
 
 After first boot, confirm the log shows `Schema → ensured` and

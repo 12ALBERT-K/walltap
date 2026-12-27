@@ -750,6 +750,8 @@ const GROUP_CALLS_ON = window.group_calls === true;
 const LIVEKIT_URL = typeof window.livekit_url === "string" ? window.livekit_url : "";
 const SEARCH_ON = window.search !== false;
 const EXPORT_ON = window.export_transcript !== false;
+const SECRET_ROOMS_ON = window.secret_rooms === true;
+const e2eeRoomKeys = new Map(); // roomId -> { keyId, key }
 const MENU_REACTIONS = ["👍","❤️","😂","😮","😢","🔥"];
 const MENU_MORE_REACTIONS = ["👍","👎","❤️","🧡","💛","💚","💙","💜","😂","😍","😮","😢","😡","🔥","🎉","👏","🙏","💯","✨","🚀","😭","🥳","🤔","👀"];
 let menuState = { post: null, section: null, trigger: null, anchorRect: null };
@@ -831,13 +833,14 @@ async function syncFeed() {
       if (section) { section.remove(); applied++; }
     });
     const fresh = [...(data.posts || []), ...(data.edited || [])];
-    fresh.forEach(post => {
-      if (!post || !post.id) return;
+    await decryptPostsForDisplay(fresh);
+    for (const post of fresh) {
+      if (!post || !post.id) continue;
       const old = feed.querySelector(`[data-id="${CSS.escape(post.id)}"]`);
       const el = createPostElement(post);
       if (old) old.replaceWith(el); else appendPost(el, false);
       applied++;
-    });
+    }
     mergeIntoFeedCache(roomId, fresh, data.tombstones);
     lastSyncAt = Number(data.serverTime) || Date.now();
     if (applied) logEvent("catchup_applied", { count: applied, room_id: roomId || null });
@@ -1475,6 +1478,7 @@ async function loadPosts() {
     }
     const posts = await parseJsonSafe(res);
     if (epoch !== feedEpoch) return;
+    await decryptPostsForDisplay(posts);
 
     posts.forEach(post => {
       if (feed.querySelector(`[data-id="${post.id}"]`)) return;
@@ -1608,6 +1612,12 @@ function buildPostForm(payload, id) {
   if (payload.text) fd.append("text", payload.text);
   if (payload.roomId) fd.append("room", payload.roomId);
   if (payload.replyTo) fd.append("replyTo", payload.replyTo);
+  if (payload.encrypted) {
+    fd.append("ciphertext", payload.ciphertext || "");
+    fd.append("nonce", payload.nonce || "");
+    fd.append("key_id", payload.key_id || "");
+    fd.append("enc_version", String(payload.enc_version || 1));
+  }
   (payload.files || []).forEach(f => fd.append("files", f.blob || f, f.name || "attachment"));
   return fd;
 }
@@ -1951,6 +1961,15 @@ async function flushOutbox() {
 // ============================================================
 //  submitPost()
 // ============================================================
+async function preparePayloadForSend(payload) {
+  if (!payload.roomId) return payload;
+  const room = roomById(payload.roomId);
+  if (!room || room.mode !== "secret" || !SECRET_ROOMS_ON) return payload;
+  if (payload.files && payload.files.length) throw new Error("Encrypted attachments are not supported yet in secret rooms.");
+  const enc = await encryptOutgoing(payload.roomId, payload.text || "");
+  return { ...payload, text: "", encrypted: true, ...enc };
+}
+
 async function submitPost() {
   if (postBtn.disabled) return;
   if (recorder) return;
@@ -1958,12 +1977,13 @@ async function submitPost() {
   const text = input.value.trim();
   if (!text && attachments.length === 0) return;
 
-  const payload = composerPayload();
+  let payload = composerPayload();
 
   postBtn.disabled   = true;
   postBtn.classList.add("sending");
 
   try {
+    payload = await preparePayloadForSend(payload);
     if (navigator.onLine === false) {
       const queued = await queuePost(payload);
       if (queued) clearComposer();
@@ -1984,6 +2004,7 @@ async function submitPost() {
     }
 
     const newPost = await parseJsonSafe(res);
+    await decryptPostForDisplay(newPost);
     localIds.add(newPost.id);
     if (!firstPostSentThisSession) {
       firstPostSentThisSession = true;
@@ -2531,17 +2552,28 @@ function closeRoomInfo() { if (roomInfoOverlay) roomInfoOverlay.style.display = 
 async function createRoom() {
   const name = (roomNameInput?.value || "").trim();
   if (name.length < 2) { if (roomsError) roomsError.textContent = "Room name must be 2-40 characters."; return; }
+  const secretToggle = document.getElementById("room-secret-toggle");
+  const wantSecret = !!(SECRET_ROOMS_ON && secretToggle && secretToggle.checked);
+  if (wantSecret) {
+    const ok = confirm("Create a secret room?\n\nMessages will be end-to-end encrypted on your devices. If you reset your password with a recovery code and do not have a key backup or another trusted device, secret-room messages may become permanently unreadable on a new device.");
+    if (!ok) return;
+  }
   roomCreateBtn.disabled = true; roomsError.textContent = "";
   try {
-    const res = await apiFetch("/api/rooms", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ name }) });
+    if (wantSecret) await ensureE2eeReady();
+    const res = await apiFetch("/api/rooms", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ name, mode: wantSecret ? "secret" : "normal" }) });
     const data = await parseJsonSafe(res);
     if (!res.ok) { roomsError.textContent = (data && data.error) || "Could not create the room."; return; }
     myRooms.push(data.room);
-    roomNameInput.value = "";
+    if (wantSecret && data.room && data.room.id) {
+      await createSecretRoomKey(data.room.id);
+    }
+    if (roomNameInput) roomNameInput.value = "";
+    if (secretToggle) secretToggle.checked = false;
     closeRoomsModal();
     await switchRoom(data.room.id);
     openRoomInfo();
-  } catch (_) { roomsError.textContent = "Could not create the room."; }
+  } catch (e) { console.error("createRoom failed", e); roomsError.textContent = "Could not create the room."; }
   finally { roomCreateBtn.disabled = false; }
 }
 
@@ -2583,6 +2615,86 @@ async function handleDeepLinks() {
   } else if (room && roomById(room)) {
     await switchRoom(room);
   }
+}
+
+// ── E2EE secret rooms (MVP) ─────────────────────────────────
+let e2eeReady = false;
+async function ensureE2eeReady() {
+  if (!SECRET_ROOMS_ON || e2eeReady || !window.WalltapE2EE) return e2eeReady;
+  try {
+    const rec = await window.WalltapE2EE.ensureDeviceKeypair();
+    await apiFetch("/api/e2ee/keys", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId: window.WalltapE2EE.getDeviceId(), publicJwk: rec.publicJwk, keyType: "ecdh-p256" })
+    });
+    e2eeReady = true;
+  } catch (e) { console.error("E2EE init failed:", e); }
+  return e2eeReady;
+}
+
+async function ensureRoomKey(roomId) {
+  if (!SECRET_ROOMS_ON || !roomId || !window.WalltapE2EE) return null;
+  if (e2eeRoomKeys.has(roomId)) return e2eeRoomKeys.get(roomId);
+  await ensureE2eeReady();
+  const deviceId = window.WalltapE2EE.getDeviceId();
+  const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/keys?deviceId=${encodeURIComponent(deviceId)}`);
+  if (!res.ok) return null;
+  const data = await parseJsonSafe(res).catch(() => ({}));
+  const wraps = Array.isArray(data.wraps) ? data.wraps : [];
+  const wrap = wraps[0];
+  if (!wrap) return null;
+  const rec = await window.WalltapE2EE.ensureDeviceKeypair();
+  try {
+    const key = await window.WalltapE2EE.unwrapRoomKey(wrap, rec.privateJwk);
+    const entry = { keyId: wrap.key_id || wrap.keyId, key };
+    e2eeRoomKeys.set(roomId, entry);
+    return entry;
+  } catch (e) {
+    console.error("unwrap failed", e);
+    return null;
+  }
+}
+
+async function createSecretRoomKey(roomId) {
+  await ensureE2eeReady();
+  const deviceId = window.WalltapE2EE.getDeviceId();
+  const rec = await window.WalltapE2EE.ensureDeviceKeypair();
+  const roomKey = await window.WalltapE2EE.createRoomKey();
+  const keyId = "k_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+  const wrapped = await window.WalltapE2EE.wrapRoomKey(roomKey, rec.publicJwk);
+  const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/keys`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ senderDeviceId: deviceId, wraps: [{ keyId, recipientUserId: currentUserId, recipientDeviceId: deviceId, ...wrapped }] })
+  });
+  if (!res.ok) throw new Error("Failed to store room key");
+  e2eeRoomKeys.set(roomId, { keyId, key: roomKey });
+  return { keyId, key: roomKey };
+}
+
+async function encryptOutgoing(roomId, text) {
+  const entry = await ensureRoomKey(roomId);
+  if (!entry) throw new Error("Missing room key. Open the room on a device that has the key.");
+  const env = await window.WalltapE2EE.encryptText(entry.key, text, { roomId, keyId: entry.keyId, v: 1 });
+  return { ciphertext: env.ciphertext, nonce: env.nonce, key_id: entry.keyId, enc_version: env.encVersion };
+}
+
+async function decryptPostForDisplay(post) {
+  if (!post || !post.encrypted) return post;
+  if (!SECRET_ROOMS_ON || !window.WalltapE2EE || !post.roomId) { post.text = "[Encrypted message]"; return post; }
+  try {
+    const entry = await ensureRoomKey(post.roomId);
+    if (!entry) { post.text = "🔒 Encrypted message (key not available on this device)"; return post; }
+    post.text = await window.WalltapE2EE.decryptText(entry.key, post, { roomId: post.roomId, keyId: post.keyId || entry.keyId, v: 1 });
+  } catch (_) {
+    post.text = "🔒 Encrypted message (cannot decrypt on this device)";
+  }
+  return post;
+}
+
+async function decryptPostsForDisplay(posts) {
+  if (!Array.isArray(posts)) return posts;
+  for (const p of posts) await decryptPostForDisplay(p);
+  return posts;
 }
 
 // ── Group calls (LiveKit, room-scoped) ──────────────────────
@@ -3218,6 +3330,7 @@ function enterRecoveryMode() {
 }
 
 function enterApp() {
+  if (SECRET_ROOMS_ON) ensureE2eeReady().catch(() => {});
   authOverlay.classList.add("hidden");
   headerUser.textContent = currentUser || "";
   if (notifyBtn) notifyBtn.style.display = "";

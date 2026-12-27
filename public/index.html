@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -10,13 +10,13 @@
   <meta name="theme-color" content="#073642" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="description" content="Walltap — a real-time public board for sharing text and files." />
+  <meta name="description" content="Walltap â€” a real-time public board for sharing text and files." />
 
 
   <style>
     /* -- DESIGN TOKENS --------------------------------------- */
     :root {
-      /* Solarized Dark palette — https://ethanschoonover.com/solarized */
+      /* Solarized Dark palette â€” https://ethanschoonover.com/solarized */
       --base03:  #002b36;
       --base02:  #073642;
       --base01:  #586e75;
@@ -49,7 +49,7 @@
       --font:          "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif;
       --tray-h:        78px;      /* height of the fixed bottom tray */
       --col:           760px;     /* max content width (feed / tray / header) */
-      --header-h:      62px;      /* header height — measured at runtime by app.js */
+      --header-h:      62px;      /* header height â€” measured at runtime by app.js */
       --rail:          240px;     /* width of the online-people sidebar (wide screens) */
 
     /* Solarized doodle texture: faint sketched icons on the
@@ -72,7 +72,7 @@
     }
 
     /* -- CHAT COLUMN ----------------------------------------- */
-    /* Transparent shell — the doodle background runs across the
+    /* Transparent shell â€” the doodle background runs across the
        whole page so the column never shows visible edges. */
     .board {
       position: relative;
@@ -82,7 +82,7 @@
       flex-direction: column;
     }
 
-    /* Body of the board: the reading column, plus — on wide screens —
+    /* Body of the board: the reading column, plus â€” on wide screens â€”
        a vertical sidebar listing who's online (see the media query below). */
     .board-body {
       display: flex;
@@ -237,7 +237,7 @@
       user-select: none;
     }
 
-    /* Paging control — the feed only holds the newest page until asked for more */
+    /* Paging control â€” the feed only holds the newest page until asked for more */
     .net-banner { width:100%; max-width:var(--col); margin:.6rem auto 0; padding:.55rem .85rem; display:none; align-items:center; justify-content:space-between; gap:.75rem; border:1px solid rgba(181,137,0,.45); background:rgba(181,137,0,.12); color:#f3d37a; border-radius:10px; font-size:.82rem; }
     .net-banner.show { display:flex; }
     .net-banner-retry { border:1px solid rgba(243,211,122,.45); background:transparent; color:#f3d37a; border-radius:999px; padding:.25rem .7rem; font:inherit; font-size:.76rem; cursor:pointer; }
@@ -385,7 +385,7 @@
     .post.pending { opacity: .72; }
     .post.pending .post-ticks { color: var(--text-sub); }
 
-    /* Erase button — lives inside the meta row */
+    /* Erase button â€” lives inside the meta row */
     .post-delete {
       border: none;
       background: none;
@@ -399,7 +399,7 @@
     }
     .post-delete:hover { color: var(--red); opacity: 1; }
 
-    /* Erase animation — added by JS before DOM removal */
+    /* Erase animation â€” added by JS before DOM removal */
     .post.erasing {
       animation: erase-out 0.22s ease-in forwards;
       pointer-events: none;
@@ -562,7 +562,7 @@
 
     .tray button .rec-icon { display: none; }
 
-    /* Mic button — always visible beside Send */
+    /* Mic button â€” always visible beside Send */
     .tray button#mic-btn {
       background: none;
       color: var(--text-sub);
@@ -1170,7 +1170,7 @@
     ::-webkit-scrollbar-thumb:hover { background: var(--base0); }
 
     /* -- RESPONSIVE ------------------------------------------ */
-    /* Wider reading column on large desktop screens — prevents the board
+    /* Wider reading column on large desktop screens â€” prevents the board
        from looking like a narrow strip marooned in empty space. */
     @media (min-width: 1200px) {
       :root { --col: 980px; }
@@ -1296,7 +1296,7 @@
       <p><span class="online-dot"></span><span id="board-subtitle">online - public board</span></p>
       <p id="typing-status" class="typing-status" aria-live="polite"></p>
     </div>
-    <button id="starred-btn" class="logout-btn" title="Starred messages" aria-label="Starred messages" style="display:none;">★</button>
+    <button id="starred-btn" class="logout-btn" title="Starred messages" aria-label="Starred messages" style="display:none;">â˜…</button>
     <button id="search-btn" class="logout-btn" title="Search" aria-label="Search" style="display:none;">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
@@ -1334,7 +1334,7 @@
 
   <div class="board-body">
 
-    <!-- Live people — tap someone to start a video call.
+    <!-- Live people â€” tap someone to start a video call.
          Wide screens: vertical sidebar. Narrow screens: horizontal strip. -->
     <aside class="online-bar hidden-bar" id="online-bar">
       <span class="online-label">Online</span>
@@ -1344,7 +1344,7 @@
     <div class="board-main">
 
   <!--
-    FEED — app.js injects a new <section class="post"> here
+    FEED â€” app.js injects a new <section class="post"> here
     for every post it receives from GET /api/posts, and for
     each new post created via the compose form. The feed is
     paged: it loads the newest PAGE_SIZE posts and walks
@@ -1358,7 +1358,7 @@
     <button type="button" id="load-older-btn">Load older posts</button>
   </div>
   <div id="pin-banner" class="pin-banner" role="button" tabindex="0" aria-label="Jump to pinned message">
-    <span class="pin-banner-icon" aria-hidden="true">📌</span>
+    <span class="pin-banner-icon" aria-hidden="true">ðŸ“Œ</span>
     <span id="pin-banner-text" class="pin-banner-text">Pinned message</span>
     <button type="button" id="pin-banner-btn" class="pin-banner-btn">View</button>
   </div>
@@ -1369,7 +1369,7 @@
     </div>
   </main>
 
-  <!-- Privacy disclosure — retention for moderation / safety -->
+  <!-- Privacy disclosure â€” retention for moderation / safety -->
   <footer class="board-footer">
     Messages you erase are hidden from the board but may be retained by Walltap
     for moderation and safety purposes.
@@ -1380,7 +1380,7 @@
 
 </div><!-- /.board -->
 
-<!-- CHAT TRAY — fixed compose area at the bottom -->
+<!-- CHAT TRAY â€” fixed compose area at the bottom -->
 <div class="tray">
   <div class="tray-inner">
     <div id="outbox-status" class="outbox-status" aria-live="polite"></div>
@@ -1437,7 +1437,7 @@
   </div>
 </div>
 
-<!-- Attachment preview — files ready to send with the next post -->
+<!-- Attachment preview â€” files ready to send with the next post -->
 <div id="attach-preview"></div>
 
 <!-- Incoming call overlay -->
@@ -1445,7 +1445,7 @@
   <div class="incoming-box">
     <div class="ring-avatar" id="incoming-avatar">?</div>
     <h2 id="incoming-name"></h2>
-    <p>Incoming video call…</p>
+    <p>Incoming video callâ€¦</p>
     <div class="incoming-actions">
       <button class="btn-answer" id="call-accept-btn" title="Answer"
               aria-label="Answer the call">
@@ -1468,7 +1468,7 @@
 <div class="call-overlay hidden-call" id="active-call">
   <div class="call-panel">
     <div class="call-stage">
-      <div class="call-fallback" id="call-fallback">Connecting…</div>
+      <div class="call-fallback" id="call-fallback">Connectingâ€¦</div>
       <video id="call-local-video" autoplay muted playsinline></video>
       <video id="call-remote-video" autoplay playsinline></video>
     </div>
@@ -1505,12 +1505,12 @@
   </div>
 </div>
 
-<!-- Drop overlay — shown while dragging files over the app -->
+<!-- Drop overlay â€” shown while dragging files over the app -->
 <div id="drop-overlay" aria-hidden="true">
   <div class="drop-box">Drop files to attach</div>
 </div>
 
-<!-- Auth overlay — shown when the user isn't logged in -->
+<!-- Auth overlay â€” shown when the user isn't logged in -->
 <div id="auth-overlay">
   <div class="auth-card">
     <div class="auth-logo" aria-hidden="true"><img src="logo.png" alt="" /></div>
@@ -1559,7 +1559,7 @@
     <p class="notify-modal-sub">Rooms are private groups. Only people with the invite code can read or post.</p>
     <label class="notify-quiet-label" for="room-name-input">Create a room</label>
     <input id="room-name-input" class="room-input" type="text" maxlength="40" placeholder="Room name" autocomplete="off" />
-    <div class="notify-modal-actions"><button id="room-create-btn" class="notify-save" type="button">Create room</button></div>
+    <label class="notify-opt" style="margin-top:8px;display:flex;gap:8px;align-items:flex-start;"><input type="checkbox" id="room-secret-toggle" /> <span>Create as secret room (end-to-end encrypted). <strong>Warning:</strong> if you reset your password with a recovery code, secret-room messages may become unreadable on a new device unless you have a key backup.</span></label>`n    <div class="notify-modal-actions"><button id="room-create-btn" class="notify-save" type="button">Create room</button></div>
     <div class="notify-quiet-label" style="margin-top:12px;">Join with invite code</div>
     <input id="room-code-input" class="room-input" type="text" maxlength="20" placeholder="Invite code" autocomplete="off" autocapitalize="characters" spellcheck="false" />
     <div class="notify-modal-actions"><button id="room-join-btn" class="notify-secondary" type="button">Join room</button></div>
@@ -1586,7 +1586,7 @@
       Mute this room
       <select id="roominfo-mute" aria-label="Mute this room">
         <option value="off">Not muted</option>
-        <option value="until" hidden>Muted until…</option>
+        <option value="until" hidden>Muted untilâ€¦</option>
         <option value="8h">8 hours</option>
         <option value="1w">1 week</option>
         <option value="always">Always</option>
@@ -1779,3 +1779,5 @@
 <script src="app.js"></script>
 </body>
 </html>
+
+

@@ -67,6 +67,9 @@
       # Phase 4 bots/webhooks (default off)
       - key: bots
         value: "0"
+      # Phase 5 secret rooms (E2EE MVP, default off)
+      - key: secret_rooms
+        value: "0"
       - key: REPORT_AUTO_HIDE_THRESHOLD
         value: "0"
       # Optional TURN relay for calls. Set these in the Render dashboard
