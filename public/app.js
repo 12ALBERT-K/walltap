@@ -139,6 +139,15 @@ const roomInfoDelete = document.getElementById("roominfo-delete");
 const roomInfoError = document.getElementById("roominfo-error");
 const roomInfoClose = document.getElementById("roominfo-close");
 const roomInfoMute = document.getElementById("roominfo-mute");
+const roomInfoGroupCall = document.getElementById("roominfo-group-call");
+const groupCallOverlay = document.getElementById("group-call-overlay");
+const groupCallTitle = document.getElementById("group-call-title");
+const groupCallStatus = document.getElementById("group-call-status");
+const groupCallGrid = document.getElementById("group-call-grid");
+const groupCallClose = document.getElementById("group-call-close");
+const groupCallMute = document.getElementById("group-call-mute");
+const groupCallVideo = document.getElementById("group-call-video");
+const groupCallLeave = document.getElementById("group-call-leave");
 const forwardOverlay = document.getElementById("forward-overlay");
 const forwardList = document.getElementById("forward-list");
 const forwardWarn = document.getElementById("forward-warn");
@@ -167,6 +176,11 @@ const callLocalVideo  = document.getElementById("call-local-video");
 const callRemoteVideo = document.getElementById("call-remote-video");
 const callPeerNameEl  = document.getElementById("call-peer-name");
 const callStateEl     = document.getElementById("call-state");
+const callLogBtn      = document.getElementById("call-log-btn");
+const callLogBadge    = document.getElementById("call-log-badge");
+const callLogOverlay  = document.getElementById("call-log-overlay");
+const callLogList     = document.getElementById("call-log-list");
+const callLogClose    = document.getElementById("call-log-close");
 const muteBtn         = document.getElementById("call-mute-btn");
 const camBtn          = document.getElementById("call-cam-btn");
 const hangupBtn       = document.getElementById("call-hangup-btn");
@@ -233,10 +247,16 @@ let reportTargetPost = null;
 let CALL_ICE          = [{ urls: "stun:stun.l.google.com:19302" }];
 let iceLoaded         = false;
 const CALL_TIMEOUT    = 30000;
+const CALL_ID_RE      = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 let callState         = "idle";   // idle | outgoing | incoming | connecting | active
+let callId            = null;     // server-authoritative 1:1 call UUID
+let pendingCallId     = null;     // callId from a tapped call push
 let callPeerId        = null;
 let callPeerName      = null;
 let callChannel       = null;
+let lastPresenceState = {};       // previous realtime presence state (for last-device detection)
+let deviceId          = null;     // unique per tab/device for presence tracking
+let missedCalls       = [];
 let pc                = null;
 let localStream       = null;
 let remoteStream      = null;
@@ -712,6 +732,9 @@ const REPORTS_ON = window.reports !== false;
 const TYPING_ON = window.typing !== false;
 const RECEIPTS_ON = window.receipts !== false;
 const VOICE_NOTES_ON = window.voice_notes !== false;
+const CALL_LOG_ON = window.call_log !== false;
+const GROUP_CALLS_ON = window.group_calls === true;
+const LIVEKIT_URL = typeof window.livekit_url === "string" ? window.livekit_url : "";
 const MENU_REACTIONS = ["👍","❤️","😂","😮","😢","🔥"];
 const MENU_MORE_REACTIONS = ["👍","👎","❤️","🧡","💛","💚","💙","💜","😂","😍","😮","😢","😡","🔥","🎉","👏","🙏","💯","✨","🚀","😭","🥳","🤔","👀"];
 let menuState = { post: null, section: null, trigger: null, anchorRect: null };
@@ -2547,6 +2570,186 @@ async function handleDeepLinks() {
   }
 }
 
+// ── Group calls (LiveKit, room-scoped) ──────────────────────
+let groupCallRoom = null;
+let groupCallLocalTracks = [];
+let groupCallAudioEnabled = true;
+let groupCallVideoEnabled = true;
+
+function setGroupCallStatus(msg) { if (groupCallStatus) groupCallStatus.textContent = msg; }
+
+async function ensureLiveKitClient() {
+  if (window.LivekitClient) return window.LivekitClient;
+  await new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js";
+    s.async = true;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error("load failed"));
+    document.head.appendChild(s);
+  });
+  if (!window.LivekitClient) throw new Error("LiveKit unavailable");
+  return window.LivekitClient;
+}
+
+function clearGroupCallGrid() { if (groupCallGrid) groupCallGrid.textContent = ""; }
+
+function renderGroupParticipantTile(identity, label, track, kind) {
+  if (!groupCallGrid) return;
+  let tile = groupCallGrid.querySelector(`[data-lk-id="${CSS.escape(identity)}"][data-lk-kind="${kind}"]`);
+  if (!track) {
+    if (tile) tile.remove();
+    return;
+  }
+  if (!tile) {
+    tile = document.createElement("div");
+    tile.dataset.lkId = identity;
+    tile.dataset.lkKind = kind;
+    tile.style.cssText = "position:relative;background:#073642;border-radius:10px;overflow:hidden;min-height:160px;display:flex;align-items:center;justify-content:center;";
+    const meta = document.createElement("div");
+    meta.className = "lk-meta";
+    meta.style.cssText = "position:absolute;left:8px;bottom:8px;background:rgba(0,0,0,.55);color:#fff;padding:2px 8px;border-radius:999px;font-size:12px;";
+    meta.textContent = label;
+    tile.appendChild(meta);
+    groupCallGrid.appendChild(tile);
+  }
+  const meta = tile.querySelector(".lk-meta");
+  if (meta) meta.textContent = label;
+  if (kind === "video") {
+    let video = tile.querySelector("video");
+    if (!video) {
+      video = document.createElement("video");
+      video.autoplay = true; video.playsInline = true;
+      video.muted = identity === String(currentUserId);
+      video.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
+      tile.insertBefore(video, tile.firstChild);
+    }
+    track.attach(video);
+  } else {
+    let audio = tile.querySelector("audio");
+    if (!audio) {
+      audio = document.createElement("audio");
+      audio.autoplay = true;
+      audio.style.display = "none";
+      tile.appendChild(audio);
+    }
+    track.attach(audio);
+  }
+}
+
+function detachGroupParticipant(identity) {
+  if (!groupCallGrid) return;
+  groupCallGrid.querySelectorAll(`[data-lk-id="${CSS.escape(identity)}"]`).forEach(el => el.remove());
+}
+
+function wireGroupRoom(room, LK) {
+  room
+    .on(LK.RoomEvent.TrackSubscribed, (track, pub, participant) => {
+      const name = participant.name || participant.identity || "user";
+      renderGroupParticipantTile(participant.identity, name, track, track.kind === "video" ? "video" : "audio");
+    })
+    .on(LK.RoomEvent.TrackUnsubscribed, (track, pub, participant) => {
+      try { track.detach(); } catch (_) {}
+      // remove only this kind
+      if (groupCallGrid) {
+        groupCallGrid.querySelectorAll(`[data-lk-id="${CSS.escape(participant.identity)}"][data-lk-kind="${track.kind === "video" ? "video" : "audio"}"]`).forEach(el => el.remove());
+      }
+    })
+    .on(LK.RoomEvent.ParticipantDisconnected, (participant) => {
+      detachGroupParticipant(participant.identity);
+      setGroupCallStatus(`${room.remoteParticipants.size + 1} in call`);
+    })
+    .on(LK.RoomEvent.ParticipantConnected, () => {
+      setGroupCallStatus(`${room.remoteParticipants.size + 1} in call`);
+    })
+    .on(LK.RoomEvent.Disconnected, () => {
+      setGroupCallStatus("Disconnected.");
+    });
+}
+
+async function joinGroupCall() {
+  if (!GROUP_CALLS_ON) { showToast("Group calls are not available."); return; }
+  const r = currentRoom();
+  if (!r) { showToast("Open a room first."); return; }
+  if (groupCallRoom) { if (groupCallOverlay) groupCallOverlay.style.display = "flex"; return; }
+  if (groupCallTitle) groupCallTitle.textContent = `Group call — ${r.name}`;
+  if (groupCallOverlay) { groupCallOverlay.style.display = "flex"; groupCallOverlay.setAttribute("aria-hidden", "false"); }
+  clearGroupCallGrid();
+  setGroupCallStatus("Connecting…");
+  try {
+    const res = await apiFetch("/api/livekit/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: r.id }),
+    });
+    const data = await parseJsonSafe(res).catch(() => ({}));
+    if (!res.ok || !data || !data.token || !data.url) {
+      setGroupCallStatus("Could not join group call.");
+      return;
+    }
+    const LK = await ensureLiveKitClient();
+    const room = new LK.Room({ adaptiveStream: true, dynacast: true });
+    wireGroupRoom(room, LK);
+    await room.connect(data.url, data.token);
+    groupCallRoom = room;
+    groupCallAudioEnabled = true;
+    groupCallVideoEnabled = true;
+
+    // Publish local media (best effort).
+    try {
+      const tracks = await LK.createLocalTracks({ audio: true, video: true });
+      groupCallLocalTracks = tracks;
+      for (const t of tracks) {
+        await room.localParticipant.publishTrack(t);
+        const kind = t.kind === "video" ? "video" : "audio";
+        renderGroupParticipantTile(room.localParticipant.identity, `${currentUser || "You"} (you)`, t, kind);
+      }
+    } catch (_) {
+      // Try audio only.
+      try {
+        const tracks = await LK.createLocalTracks({ audio: true, video: false });
+        groupCallLocalTracks = tracks;
+        for (const t of tracks) {
+          await room.localParticipant.publishTrack(t);
+          renderGroupParticipantTile(room.localParticipant.identity, `${currentUser || "You"} (you)`, t, "audio");
+        }
+        groupCallVideoEnabled = false;
+      } catch (_) {
+        setGroupCallStatus("Connected (no mic/camera permission).");
+      }
+    }
+    setGroupCallStatus(`${room.remoteParticipants.size + 1} in call`);
+  } catch (err) {
+    console.error("Group call join failed:", err);
+    setGroupCallStatus("Could not join group call.");
+  }
+}
+
+async function leaveGroupCall() {
+  const room = groupCallRoom;
+  groupCallRoom = null;
+  for (const t of groupCallLocalTracks) { try { t.stop(); } catch (_) {} }
+  groupCallLocalTracks = [];
+  if (room) { try { await room.disconnect(); } catch (_) {} }
+  clearGroupCallGrid();
+  setGroupCallStatus("Not connected.");
+  if (groupCallOverlay) { groupCallOverlay.style.display = "none"; groupCallOverlay.setAttribute("aria-hidden", "true"); }
+}
+
+function toggleGroupCallMute() {
+  if (!groupCallRoom) return;
+  groupCallAudioEnabled = !groupCallAudioEnabled;
+  groupCallRoom.localParticipant.setMicrophoneEnabled(groupCallAudioEnabled).catch(() => {});
+  if (groupCallMute) groupCallMute.textContent = groupCallAudioEnabled ? "Mute" : "Unmute";
+}
+
+function toggleGroupCallVideo() {
+  if (!groupCallRoom) return;
+  groupCallVideoEnabled = !groupCallVideoEnabled;
+  groupCallRoom.localParticipant.setCameraEnabled(groupCallVideoEnabled).catch(() => {});
+  if (groupCallVideo) groupCallVideo.textContent = groupCallVideoEnabled ? "Camera off" : "Camera on";
+}
+
 async function openRoomInfo() {
   const r = currentRoom();
   if (!r) return;
@@ -2554,6 +2757,7 @@ async function openRoomInfo() {
   roomInfoCode.textContent = r.inviteCode || "";
   roomInfoRotate.style.display = r.role === "owner" ? "" : "none";
   roomInfoDelete.style.display = r.role === "owner" ? "" : "none";
+  if (roomInfoGroupCall) roomInfoGroupCall.style.display = GROUP_CALLS_ON ? "" : "none";
   roomInfoError.textContent = "";
   roomInfoCopy.textContent = "Copy invite link";
   if (roomInfoMute) roomInfoMute.value = isRoomMuted(r.id) ?
@@ -3011,6 +3215,9 @@ function enterApp() {
   connectRealtime();
   connectCalls();
   loadIceServers().catch(() => {});
+  if (CALL_LOG_ON && callLogBtn) callLogBtn.style.display = "";
+  loadMissedCalls().catch(() => {});
+  handlePendingCallPush().catch(() => {});
   updateOutboxStatus();
   flushOutbox();
   logEvent("page_view");
@@ -3018,6 +3225,8 @@ function enterApp() {
 
 function showSignInOverlay() {
   if (notifyBtn) notifyBtn.style.display = "none";
+  if (callLogBtn) callLogBtn.style.display = "none";
+  closeCallLog();
   authOverlay.classList.remove("hidden");
   showSignInForm();
 }
@@ -3290,6 +3499,7 @@ function handleVisibilityForUnread() {
   if (document.visibilityState === "visible") {
     clearUnread();
     apiFetch("/api/notifications/seen", { method:"POST" }).catch(() => {});
+    loadMissedCalls().catch(() => {});
   }
 }
 
@@ -3299,7 +3509,11 @@ function handleNotificationClickFromUrl() {
     const n = p.get("n");
     if (n) {
       logEvent("notification_clicked", { type: String(n).slice(0, 40) });
+      if (n === "call" && CALL_ID_RE.test(String(p.get("callId") || ""))) {
+        pendingCallId = p.get("callId");
+      }
       p.delete("n");
+      p.delete("callId");
       const q = p.toString();
       history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + location.hash);
     }
@@ -3310,6 +3524,9 @@ function initNotifications() {
   fillQuietHourSelects();
   if (notifyBtn) notifyBtn.addEventListener("click", openNotifyModal);
   if (notifyClose) notifyClose.addEventListener("click", closeNotifyModal);
+  if (callLogBtn) callLogBtn.addEventListener("click", openCallLog);
+  if (callLogClose) callLogClose.addEventListener("click", closeCallLog);
+  if (callLogOverlay) callLogOverlay.addEventListener("click", (e) => { if (e.target === callLogOverlay) closeCallLog(); });
   if (notifyModal) notifyModal.addEventListener("click", (e) => { if (e.target === notifyModal) closeNotifyModal(); });
   if (notifySave) notifySave.addEventListener("click", saveNotificationPrefs);
   if (notifyEnablePush) notifyEnablePush.addEventListener("click", () => enablePushNotifications("settings"));
@@ -3685,26 +3902,74 @@ function inCall() {
   return callState !== "idle";
 }
 
-function sendCallSignal(event, payload) {
-  if (!callChannel || callChannel.state !== "joined") return;
-  try {
-    callChannel.send({ type: "broadcast", event, payload });
-  } catch (_) {}
+function newCallId() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 }
 
-function currentPresencePeers() {
+// Presence is keyed per device by Supabase realtime; one user with several tabs
+// has several keys. Dedupe by user id so the online bar never flips.
+function dedupePresenceState(state, selfId) {
   const peers = new Map();
-  if (!callChannel) return peers;
-  const state = callChannel.presenceState() || {};
+  if (!state || typeof state !== "object") return peers;
   for (const key of Object.keys(state)) {
-    for (const p of state[key]) {
-      if (!p || !p.id || p.id === currentUserId) continue;
-      if (!peers.has(p.id)) {
-        peers.set(p.id, String(p.name || "user").slice(0, 40));
-      }
+    const entries = state[key];
+    if (!Array.isArray(entries)) continue;
+    for (const p of entries) {
+      if (!p || !p.id || p.id === selfId) continue;
+      if (!peers.has(p.id)) peers.set(p.id, String(p.name || "user").slice(0, 40));
     }
   }
   return peers;
+}
+
+function presenceDeviceCount(state, userId) {
+  if (!state || typeof state !== "object" || !userId) return 0;
+  let n = 0;
+  for (const key of Object.keys(state)) {
+    const entries = state[key];
+    if (Array.isArray(entries) && entries.some(p => p && p.id === userId)) n++;
+  }
+  return n;
+}
+
+function signalMatchesCall(payload) {
+  return !payload || !callId || !payload.callId || payload.callId === callId;
+}
+
+function sendCallSignal(event, payload = {}) {
+  if (!callChannel || callChannel.state !== "joined") return;
+  try {
+    callChannel.send({ type: "broadcast", event, payload: { ...payload, callId } });
+  } catch (_) {}
+}
+
+async function reportCallOutcome(outcome, id = callId) {
+  if (!id || !CALL_ID_RE.test(id)) return;
+  try {
+    await apiFetch(`/api/calls/${encodeURIComponent(id)}/event`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ outcome })
+    });
+  } catch (_) {}
+}
+
+async function loadCallState(id) {
+  if (!CALL_ID_RE.test(String(id || ""))) return null;
+  try {
+    const res = await apiFetch(`/api/calls/${encodeURIComponent(id)}`);
+    if (!res.ok) return null;
+    return await parseJsonSafe(res);
+  } catch (_) { return null; }
+}
+
+function currentPresencePeers() {
+  if (!callChannel || typeof callChannel.presenceState !== "function") return new Map();
+  return dedupePresenceState(callChannel.presenceState() || {}, currentUserId);
 }
 
 function renderOnlineUsers() {
@@ -3751,9 +4016,17 @@ function connectCalls() {
     callChannel = null;
   }
 
+  try {
+    deviceId = window.crypto && typeof window.crypto.randomUUID === "function"
+      ? window.crypto.randomUUID() : String(Math.random()).slice(2);
+  } catch (_) { deviceId = String(Math.random()).slice(2); }
+  lastPresenceState = {};
+
   callChannel = supabase
     .channel("calls", { config: { private: true } })
     .on("presence", { event: "sync" }, () => refreshPresence())
+    .on("presence", { event: "join" }, () => refreshPresence())
+    .on("presence", { event: "leave" }, () => refreshPresence())
     .on("broadcast", { event: "call-invite" },  ({ payload }) => handleCallInvite(payload))
     .on("broadcast", { event: "call-accept" },  ({ payload }) => handleCallAccept(payload))
     .on("broadcast", { event: "call-decline" }, ({ payload }) => handleCallDecline(payload))
@@ -3769,17 +4042,24 @@ function connectCalls() {
       if (status === "CLOSED") console.warn("Calls channel closed.");
       if (status === "SUBSCRIBED") {
         try {
-          await callChannel.track({ id: currentUserId, name: currentUser || "user" });
+          await callChannel.track({ id: currentUserId, name: currentUser || "user", deviceId });
         } catch (_) {}
-        renderOnlineUsers();
+        refreshPresence();
       }
     });
 }
 
 function refreshPresence() {
+  const before = lastPresenceState;
+  const after = callChannel && typeof callChannel.presenceState === "function"
+    ? callChannel.presenceState() || {} : {};
+  lastPresenceState = after;
   renderOnlineUsers();
-  // If the person you're talking to (or ringing) disconnected, hang up.
-  if (inCall() && callPeerId && !currentPresencePeers().has(callPeerId)) {
+  // Only hang up when the peer's LAST device disconnects; one tab closing out
+  // of several must not flip the online state or drop the call.
+  const lastDeviceGone = presenceDeviceCount(before, callPeerId) > 0
+    && presenceDeviceCount(after, callPeerId) === 0;
+  if (inCall() && callPeerId && lastDeviceGone) {
     showToast(`${callPeerName} went offline.`);
     teardownCall();
   }
@@ -3820,6 +4100,7 @@ async function startCall(peerId, peerName) {
   // yields across a real user gesture, so with the state set afterwards two fast
   // clicks both passed the inCall() guard: the second overwrote localStream
   // without stopping the first, leaving that camera live with no UI to end it.
+  callId       = newCallId();
   callPeerId   = peerId;
   callPeerName = peerName;
   callState    = "outgoing";
@@ -3827,64 +4108,103 @@ async function startCall(peerId, peerName) {
   const stream = await getLocalStream(true);
   if (!stream) {
     callState = "idle";
+    callId = null;
     callPeerId = null;
     callPeerName = null;
     return;
   }
+  if (callState !== "outgoing") return;
   localStream  = stream;
 
   sendCallSignal("call-invite", {
     to: peerId,
     fromUser: { id: currentUserId, name: currentUser },
-    mode: "video"
+    mode: "video",
+    callId
   });
-  // If callee is not online in presence, ask server to send push (TTL 30s)
-  try {
-    const peers = typeof currentPresencePeers === "function" ? currentPresencePeers() : new Set();
-    if (!peers.has(peerId)) {
-      apiFetch("/api/call/notify", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ to: peerId }) }).catch(() => {});
+  // Server registers the call, enforces busy across devices, and sends a push
+  // with this callId when the callee isn't recently active (TTL 30s).
+  const registeredId = callId;
+  apiFetch("/api/call/notify", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ to: peerId, callId: registeredId })
+  }).then(async (res) => {
+    if (callId !== registeredId || callState !== "outgoing") return;
+    if (res.status === 409) {
+      showToast(`${peerName} is already in a call.`);
+      reportCallOutcome("busy", registeredId);
+      teardownCall();
+    } else if (res.status === 410) {
+      showToast("Call expired.");
+      teardownCall();
     }
-  } catch (_) {}
+  }).catch(() => {});
 
   showActiveCall(peerName, "Ringing…");
   attachLocalVideo();
   callLogEvent("call_started", { direction: "outbound", mode: "video" });
 
   ringTimer = setTimeout(() => {
+    if (callState !== "outgoing" || callId !== registeredId) return;
+    reportCallOutcome("timeout", registeredId);
     showToast(`${peerName} didn't answer.`);
     endCall({ internal: true });
   }, CALL_TIMEOUT);
 }
 
 // ── Incoming call ────────────────────────────────────────────
-function handleCallInvite(payload) {
-  if (!payload || payload.to !== currentUserId || !payload.fromUser) return;
-  if (inCall()) {
-    sendCallSignal("call-busy", { to: payload.fromUser.id });
-    return;
-  }
-  callPeerId = payload.fromUser.id;
-  callPeerName = String(payload.fromUser.name || "user").slice(0, 40);
+function showIncomingCall(peerId, peerName, id, durationMs) {
+  callId = id;
+  callPeerId = peerId;
+  callPeerName = peerName;
   callState = "incoming";
-  incomingName.textContent = callPeerName;
-  incomingAvatar.textContent = (callPeerName.trim()[0] || "?").toUpperCase();
+  incomingName.textContent = peerName;
+  incomingAvatar.textContent = (peerName.trim()[0] || "?").toUpperCase();
   incomingCall.classList.remove("hidden-call");
-  callLogEvent("call_received", { mode: payload.mode || "video" });
+  callLogEvent("call_received", { mode: "video" });
   startRing();
 
   ringTimer = setTimeout(() => {
-    if (callState !== "incoming") return;
+    if (callState !== "incoming" || callId !== id) return;
+    reportCallOutcome("missed", id);
     stopRing();
     incomingCall.classList.add("hidden-call");
     callState = "idle";
+    callId = null;
     callPeerId = null;
     callPeerName = null;
     showToast("Missed call.");
-  }, CALL_TIMEOUT);
+    loadMissedCalls();
+  }, durationMs);
+}
+
+async function handleCallInvite(payload) {
+  if (!payload || payload.to !== currentUserId || !payload.fromUser) return;
+  const id = String(payload.callId || "");
+  if (!CALL_ID_RE.test(id) || (callId && callId === id)) return;
+  if (inCall()) {
+    sendCallSignal("call-busy", { to: payload.fromUser.id, callId: id });
+    reportCallOutcome("busy", id);
+    return;
+  }
+  // Server-state check prevents a stale broadcast or a second device from
+  // ringing after the call was answered or expired (30s ring window).
+  const st = await loadCallState(id);
+  if (!st || st.state !== "ringing" || st.callee !== currentUserId) return;
+  const remaining = Math.min(CALL_TIMEOUT, Number(st.remainingMs) || 0);
+  if (remaining <= 0) return;
+  if (inCall()) {
+    sendCallSignal("call-busy", { to: payload.fromUser.id, callId: id });
+    reportCallOutcome("busy", id);
+    return;
+  }
+  const peerName = String((st.callerName || payload.fromUser.name || "user")).slice(0, 40);
+  showIncomingCall(st.caller, peerName, id, remaining);
 }
 
 async function acceptCall() {
   if (callState !== "incoming") return;
+  const id = callId;
   stopRing();
   clearTimeout(ringTimer);
   ringTimer = null;
@@ -3895,6 +4215,7 @@ async function acceptCall() {
     // No media permission → let the caller know instead of hanging.
     sendCallSignal("call-error", { to: callPeerId });
     callState = "idle";
+    callId = null;
     callPeerId = null;
     callPeerName = null;
     return;
@@ -3903,13 +4224,14 @@ async function acceptCall() {
   const peerId = callPeerId;
   callState = "connecting";
   localStream = stream;
+  reportCallOutcome("answered", id);
   showActiveCall(callPeerName, "Connecting…");
   attachLocalVideo();
   // Build the peer connection before telling the caller we accepted, otherwise
   // its offer can arrive while ICE config is still loading and be dropped.
   await createPeerConnection();
-  if (callState !== "connecting" || !pc) return;
-  sendCallSignal("call-accept", { to: peerId });
+  if (callState !== "connecting" || !pc || callId !== id) return;
+  sendCallSignal("call-accept", { to: peerId, callId: id });
 }
 
 function declineCall() {
@@ -3918,8 +4240,10 @@ function declineCall() {
   clearTimeout(ringTimer);
   ringTimer = null;
   sendCallSignal("call-decline", { to: callPeerId });
+  reportCallOutcome("declined");
   incomingCall.classList.add("hidden-call");
   callState = "idle";
+  callId = null;
   callPeerId = null;
   callPeerName = null;
   renderOnlineUsers();
@@ -3996,7 +4320,7 @@ function flushPendingIce() {
 }
 
 async function handleCallAccept(payload) {
-  if (!payload || payload.to !== currentUserId) return;
+  if (!payload || payload.to !== currentUserId || !signalMatchesCall(payload)) return;
   if (callState !== "outgoing") return;
   clearTimeout(ringTimer);
   ringTimer = null;
@@ -4015,7 +4339,7 @@ async function handleCallAccept(payload) {
 }
 
 async function handleCallOffer(payload) {
-  if (!payload || payload.to !== currentUserId || !pc || !payload.sdp) return;
+  if (!payload || payload.to !== currentUserId || !pc || !payload.sdp || !signalMatchesCall(payload)) return;
   // A second tab answered on our behalf — quietly stop ringing here.
   if (callState === "incoming") {
     stopRing();
@@ -4041,7 +4365,7 @@ async function handleCallOffer(payload) {
 }
 
 async function handleCallAnswer(payload) {
-  if (!payload || payload.to !== currentUserId || !pc || !payload.sdp) return;
+  if (!payload || payload.to !== currentUserId || !pc || !payload.sdp || !signalMatchesCall(payload)) return;
   try {
     await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
     flushPendingIce();
@@ -4052,69 +4376,83 @@ async function handleCallAnswer(payload) {
 }
 
 async function handleCallIce(payload) {
-  if (!payload || payload.to !== currentUserId || !payload.candidate || !pc) return;
+  if (!payload || payload.to !== currentUserId || !payload.candidate || !pc || !signalMatchesCall(payload)) return;
   if (!pc.remoteDescription) { pendingIce.push(payload.candidate); return; }
   await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
 }
 
 // ── Call-terminating events ──────────────────────────────────
 function handleCallDecline(payload) {
-  if (!payload || payload.to !== currentUserId) return;
+  if (!payload || payload.to !== currentUserId || !signalMatchesCall(payload)) return;
   if (callState !== "outgoing") return;
   clearTimeout(ringTimer);
   ringTimer = null;
+  reportCallOutcome("declined");
   showToast(`${callPeerName} declined the call.`);
   teardownCall();
 }
 
 function handleCallBusy(payload) {
-  if (!payload || payload.to !== currentUserId) return;
+  if (!payload || payload.to !== currentUserId || !signalMatchesCall(payload)) return;
   if (callState !== "outgoing") return;
   clearTimeout(ringTimer);
   ringTimer = null;
+  reportCallOutcome("busy");
   showToast(`${callPeerName} is already in a call.`);
   teardownCall();
 }
 
 function handleCallCancel(payload) {
-  if (!payload || payload.to !== currentUserId) return;
+  if (!payload || payload.to !== currentUserId || !signalMatchesCall(payload)) return;
   if (callState !== "incoming") return;
   stopRing();
   clearTimeout(ringTimer);
   ringTimer = null;
-  incomingCall.classList.add("hidden-call");
-  callState = "idle";
-  callPeerId = null;
-  callPeerName = null;
+  reportCallOutcome("canceled");
+  inputCallIdle();
   showToast("The caller canceled.");
 }
 
 function handleCallEnd(payload) {
-  if (!payload || payload.to !== currentUserId) return;
+  if (!payload || payload.to !== currentUserId || !signalMatchesCall(payload)) return;
   if (!inCall()) return;
+  reportCallOutcome("completed");
   showToast("The call ended.");
   teardownCall();
 }
 
 function handleCallError(payload) {
-  if (!payload || payload.to !== currentUserId) return;
+  if (!payload || payload.to !== currentUserId || !signalMatchesCall(payload)) return;
   if (callState !== "outgoing") return;
   clearTimeout(ringTimer);
   ringTimer = null;
+  reportCallOutcome("failed");
   showToast(`${callPeerName} couldn't start the call.`);
   teardownCall();
 }
 
 // ── End / teardown ───────────────────────────────────────────
+function inputCallIdle() {
+  incomingCall.classList.add("hidden-call");
+  callState = "idle";
+  callId = null;
+  callPeerId = null;
+  callPeerName = null;
+  renderOnlineUsers();
+}
+
 function endCall(opts = {}) {
   if (!inCall()) { teardownCall(); return; }
   const wasActive = callState === "active";
+  const outcome = callState === "outgoing" ? "canceled"
+    : callState === "incoming" ? "declined" : "completed";
   if (!opts.internal && callPeerId && callChannel) {
     const ev = callState === "outgoing" ? "call-cancel"
       : callState === "incoming" ? "call-decline"
       : "call-end";
     sendCallSignal(ev, { to: callPeerId });
   }
+  reportCallOutcome(outcome);
   if (wasActive) {
     callLogEvent("call_ended", { duration_seconds: callSeconds });
   }
@@ -4152,6 +4490,7 @@ function teardownCall() {
   activeCall.classList.add("hidden-call");
 
   callState = "idle";
+  callId = null;
   callPeerId = null;
   callPeerName = null;
   renderOnlineUsers();
@@ -4159,6 +4498,102 @@ function teardownCall() {
 
 function callLogEvent(type, meta) {
   logEvent(type, { ...meta, peer_id: callPeerId, peer_name: callPeerName });
+}
+
+// ── Missed-call log (Phase 3, behind call_log) ───────────────
+async function loadMissedCalls() {
+  if (!CALL_LOG_ON || !currentUserId) return;
+  try {
+    const res = await apiFetch("/api/calls/missed");
+    if (!res.ok) return;
+    const data = await parseJsonSafe(res);
+    missedCalls = Array.isArray(data.missed) ? data.missed : [];
+    const unread = Math.max(0, Number(data.unread) || 0);
+    if (callLogBadge) {
+      callLogBadge.textContent = unread > 99 ? "99+" : String(unread);
+      callLogBadge.style.display = unread > 0 ? "" : "none";
+    }
+    if (callLogOpen) renderMissedCalls();
+  } catch (_) {}
+}
+
+function renderMissedCalls() {
+  if (!callLogList) return;
+  callLogList.innerHTML = "";
+  if (!missedCalls.length) {
+    const empty = document.createElement("div");
+    empty.className = "call-log-empty";
+    empty.textContent = "No missed calls yet.";
+    callLogList.appendChild(empty);
+    return;
+  }
+  for (const item of missedCalls) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "call-log-item" + (item.unread ? " unread" : "");
+    const label = document.createElement("span");
+    label.textContent = `Missed call from ${item.callerName || "user"}`;
+    const when = document.createElement("span");
+    when.className = "call-log-when";
+    const t = Date.parse(item.startedAt);
+    when.textContent = Number.isFinite(t)
+      ? new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+      : "";
+    btn.appendChild(label);
+    btn.appendChild(when);
+    btn.addEventListener("click", () => {
+      closeCallLog();
+      if (inCall()) { showToast("You're already in a call."); return; }
+      startCall(item.caller, item.callerName || "user");
+    });
+    callLogList.appendChild(btn);
+  }
+}
+
+function openCallLog() {
+  if (!CALL_LOG_ON || !callLogOverlay) return;
+  callLogOpen = true;
+  callLogOverlay.style.display = "flex";
+  callLogOverlay.setAttribute("aria-hidden", "false");
+  renderMissedCalls();
+  if (callLogBadge) callLogBadge.style.display = "none";
+  apiFetch("/api/calls/missed/seen", { method: "POST" }).catch(() => {});
+}
+
+function closeCallLog() {
+  callLogOpen = false;
+  if (callLogOverlay) {
+    callLogOverlay.style.display = "none";
+    callLogOverlay.setAttribute("aria-hidden", "true");
+  }
+}
+
+// A tapped call push carries its callId; restore that call only if it is still
+// ringing (server-authoritative, ≤30s). Stale callIds are silently ignored.
+async function handlePendingCallPush() {
+  const id = pendingCallId;
+  pendingCallId = null;
+  if (!id || !CALL_ID_RE.test(id)) return;
+  const st = await loadCallState(id);
+  if (!st || st.state !== "ringing" || inCall()) return;
+  const remaining = Math.min(CALL_TIMEOUT, Number(st.remainingMs) || 0);
+  if (remaining <= 0) return;
+  if (st.callee === currentUserId) {
+    showIncomingCall(st.caller, st.callerName || "user", id, remaining);
+  } else if (st.caller === currentUserId) {
+    const peerName = st.calleeName || "user";
+    callId = id;
+    callPeerId = st.callee;
+    callPeerName = peerName;
+    callState = "outgoing";
+    showActiveCall(peerName, "Ringing…");
+    ringTimer = setTimeout(() => {
+      if (callState !== "outgoing" || callId !== id) return;
+      reportCallOutcome("timeout", id);
+      showToast(`${peerName} didn't answer.`);
+      endCall({ internal: true });
+    }, remaining);
+  }
 }
 
 // ── Call controls (mute / camera / timer) ────────────────────
@@ -4384,7 +4819,10 @@ if ("serviceWorker" in navigator) {
     if (e.data && e.data.type === "walltap-flush-outbox") flushOutbox();
   });
 }
-setInterval(() => { if (navigator.onLine !== false) { flushOutbox(); syncFeed(); } }, 60000);
+setInterval(() => {
+  if (navigator.onLine !== false) { flushOutbox(); syncFeed(); }
+  if (CALL_LOG_ON && document.visibilityState === "visible") loadMissedCalls().catch(() => {});
+}, 60000);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   syncFeed().catch(() => {});
@@ -4421,6 +4859,12 @@ if (roomInfoRotate) roomInfoRotate.addEventListener('click', rotateInvite);
 if (roomInfoLeave) roomInfoLeave.addEventListener('click', leaveCurrentRoom);
 if (roomInfoDelete) roomInfoDelete.addEventListener('click', deleteCurrentRoom);
 if (roomInfoMute) roomInfoMute.addEventListener('change', () => setRoomMute(roomInfoMute.value));
+if (roomInfoGroupCall) roomInfoGroupCall.addEventListener('click', () => { joinGroupCall().catch(() => {}); });
+if (groupCallClose) groupCallClose.addEventListener('click', () => { leaveGroupCall().catch(() => {}); });
+if (groupCallLeave) groupCallLeave.addEventListener('click', () => { leaveGroupCall().catch(() => {}); });
+if (groupCallMute) groupCallMute.addEventListener('click', toggleGroupCallMute);
+if (groupCallVideo) groupCallVideo.addEventListener('click', toggleGroupCallVideo);
+if (groupCallOverlay) groupCallOverlay.addEventListener('click', (e) => { if (e.target === groupCallOverlay) leaveGroupCall().catch(() => {}); });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && currentRoomId) markRoomReadSoon(currentRoomId);
 });
