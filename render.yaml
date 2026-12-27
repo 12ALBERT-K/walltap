@@ -64,6 +64,9 @@
       # Phase 4 media previews/thumbnails
       - key: media_previews
         value: "1"
+      # Phase 4 bots/webhooks (default off)
+      - key: bots
+        value: "0"
       - key: REPORT_AUTO_HIDE_THRESHOLD
         value: "0"
       # Optional TURN relay for calls. Set these in the Render dashboard

@@ -775,6 +775,30 @@ async function main() {
     check(r.status === 200 && refreshed.files && refreshed.files.some(f => f.thumbUrl && f.thumbUrl.includes("token=")), "refresh-files returns thumbnail URL");
   }
 
+  console.log("\nBots/webhooks (Phase 4)");
+  r = await fetch(`${BASE}/api/rooms/${room.room.id}/bots`, { headers: auth(A) });
+  if (r.status === 404) {
+    check(true, "bots flag off -> endpoints gated (skipping live bot tests)");
+  } else {
+    const botsList = await r.json().catch(() => ({}));
+    check(r.status === 200 && Array.isArray(botsList.bots), "owner can list bots");
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/bots`, { method:"POST", headers:{...auth(C),"Content-Type":"application/json"}, body: JSON.stringify({ name:"evil" }) });
+    check(r.status === 404 || r.status === 403, "non-owner/non-member cannot create bot");
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/bots`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ name:"helper" }) });
+    const botRes = await r.json().catch(() => ({}));
+    check(r.status === 201 && botRes.bot && botRes.secret, "owner can create bot (secret shown once)");
+    r = await fetch(`${BASE}/api/bots/${botRes.bot.id}/inbound`, { method:"POST", headers:{ "Content-Type":"application/json", "x-walltap-bot-secret": "wrong" }, body: JSON.stringify({ text:"hi" }) });
+    check(r.status === 401, "inbound bot rejects bad secret");
+    r = await fetch(`${BASE}/api/bots/${botRes.bot.id}/inbound`, { method:"POST", headers:{ "Content-Type":"application/json", "x-walltap-bot-secret": botRes.secret }, body: JSON.stringify({ text:"bot hello "+STAMP }) });
+    const botMsg = await r.json().catch(() => ({}));
+    check(r.status === 201 && botMsg.id, "inbound bot can post message");
+    // webhook SSRF rejected
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/webhooks`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ url:"https://127.0.0.1/hook" }) });
+    check(r.status === 400, "webhook rejects private/loopback URL");
+    r = await fetch(`${BASE}/api/rooms/${room.room.id}/webhooks`, { method:"POST", headers:{...auth(C),"Content-Type":"application/json"}, body: JSON.stringify({ url:"https://example.com/hook" }) });
+    check(r.status === 404 || r.status === 403, "non-owner cannot create webhook");
+  }
+
   console.log("\nGroup calls (LiveKit)");
   const groupRoomId = room.room && room.room.id;
   r = await fetch(`${BASE}/api/livekit/token`, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ roomId: groupRoomId }) });

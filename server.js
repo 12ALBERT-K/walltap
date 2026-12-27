@@ -10,6 +10,7 @@ const notify = require("./lib/notify");
 const mod = require("./lib/moderation");
 const alive = require("./lib/alive");
 const callHelpers = require("./lib/calls");
+const ssrf = require("./lib/ssrf");
 const { AccessToken } = require("livekit-server-sdk");
 
 const app  = express();
@@ -74,6 +75,7 @@ const CALL_LOG_ENABLED = flagEnabled("call_log", "CALL_LOG_ENABLED");
 const SEARCH_ENABLED = flagEnabled("search", "SEARCH_ENABLED");
 const EXPORT_ENABLED = flagEnabled("export_transcript", "EXPORT_TRANSCRIPT_ENABLED");
 const MEDIA_PREVIEWS_ENABLED = flagEnabled("media_previews", "MEDIA_PREVIEWS_ENABLED");
+const BOTS_ENABLED = flagEnabled("bots", "BOTS_ENABLED"); // default off (risky)
 // LiveKit group calls (room-scoped). Requires LIVEKIT_* env vars; never logged.
 const LIVEKIT_URL = String(process.env.LIVEKIT_URL || "").trim();
 const LIVEKIT_API_KEY = String(process.env.LIVEKIT_API_KEY || "").trim();
@@ -199,6 +201,50 @@ const SCHEMA_SQL = `
     GENERATED ALWAYS AS (to_tsvector('simple', coalesce(text, ''))) STORED;
   CREATE INDEX IF NOT EXISTS posts_search_tsv_idx ON posts USING GIN (search_tsv);
 
+  -- Phase 4 bots/webhooks (owner-configured, room-scoped). Secrets stored as hashes.
+  CREATE TABLE IF NOT EXISTS room_bots (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    room_id     uuid NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    created_by  uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    name        text NOT NULL,
+    secret_hash text NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    revoked_at  timestamptz
+  );
+  CREATE INDEX IF NOT EXISTS room_bots_room_idx ON room_bots(room_id);
+  ALTER TABLE room_bots ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.room_bots FROM anon, authenticated;
+
+  CREATE TABLE IF NOT EXISTS room_webhooks (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    room_id     uuid NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    created_by  uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    url         text NOT NULL,
+    secret      text NOT NULL,
+    events      text NOT NULL DEFAULT 'message.created',
+    enabled     boolean NOT NULL DEFAULT true,
+    created_at  timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS room_webhooks_room_idx ON room_webhooks(room_id);
+  ALTER TABLE room_webhooks ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.room_webhooks FROM anon, authenticated;
+
+  CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    webhook_id  uuid NOT NULL REFERENCES room_webhooks(id) ON DELETE CASCADE,
+    room_id     uuid NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    event       text NOT NULL,
+    status      text NOT NULL DEFAULT 'pending',
+    attempts    integer NOT NULL DEFAULT 0,
+    last_code   integer,
+    error       text,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    next_attempt_at timestamptz NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS webhook_deliveries_webhook_idx ON webhook_deliveries(webhook_id, created_at DESC);
+  ALTER TABLE webhook_deliveries ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.webhook_deliveries FROM anon, authenticated;
+
   CREATE TABLE IF NOT EXISTS post_reactions (
     post_id    text NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
     user_id    uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -208,6 +254,8 @@ const SCHEMA_SQL = `
   );
   ALTER TABLE post_reactions ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
   ALTER TABLE post_files ADD COLUMN IF NOT EXISTS thumb_name TEXT;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS is_bot boolean NOT NULL DEFAULT false;
+  ALTER TABLE posts ADD COLUMN IF NOT EXISTS bot_name text;
   CREATE INDEX IF NOT EXISTS post_reactions_post_idx ON post_reactions(post_id);
   ALTER TABLE post_reactions ENABLE ROW LEVEL SECURITY;
   REVOKE ALL ON public.post_reactions FROM anon, authenticated;
@@ -671,7 +719,8 @@ app.get("/config.js", (req, res) => {
     `window.livekit_url=${JSON.stringify(GROUP_CALLS_ENABLED ? LIVEKIT_URL : "")};` +
     `window.search=${JSON.stringify(SEARCH_ENABLED)};` +
     `window.export_transcript=${JSON.stringify(EXPORT_ENABLED)};` +
-    `window.media_previews=${JSON.stringify(MEDIA_PREVIEWS_ENABLED)};`
+    `window.media_previews=${JSON.stringify(MEDIA_PREVIEWS_ENABLED)};` +
+    `window.bots=${JSON.stringify(BOTS_ENABLED)};`
   );
 });
 
@@ -1122,6 +1171,8 @@ async function rowToPost(row, files = [], extras = {}) {
     author:    row.author,
     authorId:  row.author_id,
     roomId:    row.room_id || null,
+    isBot:     !!row.is_bot,
+    botName:   row.bot_name || null,
     replyTo,
     editedAt:  row.edited_at || null,
     forwarded: !!row.forwarded_from,
@@ -1445,7 +1496,7 @@ app.get("/api/search", searchLimiter, requireAuth, asyncHandler(async (req, res)
     AND ${scope}`;
 
   const sql = `
-    SELECT p.id, p.author_id, p.author, p.text, p.timestamp, p.room_id, p.reply_to, p.edited_at,
+    SELECT p.id, p.author_id, p.author, p.text, p.timestamp, p.room_id, p.reply_to, p.edited_at, p.is_bot, p.bot_name,
            ts_rank_cd(p.search_tsv, websearch_to_tsquery('simple', $1)) AS rank
     FROM posts p
     WHERE ${where}
@@ -1459,7 +1510,7 @@ app.get("/api/search", searchLimiter, requireAuth, asyncHandler(async (req, res)
     const replyTargets = await fetchReplyTargets(rows.map(r => r.reply_to).filter(Boolean));
     const posts = await Promise.all(rows.map(r => rowToPost({
       id: r.id, author_id: r.author_id, author: r.author, text: r.text, timestamp: Number(r.timestamp),
-      room_id: r.room_id, reply_to: r.reply_to, edited_at: r.edited_at
+      room_id: r.room_id, reply_to: r.reply_to, edited_at: r.edited_at, is_bot: r.is_bot, bot_name: r.bot_name
     }, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies: replyTargets })));
 
     logEvent("search_used", req.user.id, { scope: roomId ? "room" : "all", results: posts.length });
@@ -1516,6 +1567,184 @@ app.get("/api/rooms/:id/export", exportLimiter, requireAuth, asyncHandler(async 
 
   res.setHeader("Content-Disposition", `attachment; filename="walltap-room-${roomId}-export.json"`);
   res.json({ room: { id: room.id, name: room.name }, exportedAt: new Date().toISOString(), capped, count: items.length, messages: items });
+}));
+
+// -- Bots & webhooks (Phase 4) ----------------------------------------------
+// Owner-configured per room. Inbound secrets stored as hashes only. Outbound
+// signed with HMAC-SHA256 + timestamp. SSRF protections are mandatory.
+const BOTS_ENABLED_SAFE = () => BOTS_ENABLED;
+function hashSecret(s) { return crypto.createHash("sha256").update(String(s)).digest("hex"); }
+function makeSecret(prefix = "") { return prefix + crypto.randomBytes(24).toString("base64url"); }
+const botCreateLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
+const botInboundLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
+
+async function requireRoomOwner(roomId, userId) {
+  if (!UUID_RE.test(String(roomId || ""))) return { ok: false, status: 404 };
+  const member = await membershipOf(roomId, userId);
+  if (!member) return { ok: false, status: 404 };
+  if (member.role !== "owner") return { ok: false, status: 403 };
+  const { data: room } = await supabase.from("rooms").select("id,name").eq("id", roomId).is("deleted_at", null).maybeSingle();
+  if (!room) return { ok: false, status: 404 };
+  return { ok: true, member, room };
+}
+
+function safeBotName(name) {
+  const n = String(name || "").trim().slice(0, 40);
+  return n || "bot";
+}
+
+app.post("/api/rooms/:id/bots", botCreateLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
+  const authz = await requireRoomOwner(req.params.id, req.user.id);
+  if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  const name = safeBotName(req.body && req.body.name);
+  const secret = makeSecret("wbt_");
+  const secretHash = hashSecret(secret);
+  const { data, error } = await supabase.from("room_bots").insert({
+    room_id: req.params.id, created_by: req.user.id, name, secret_hash: secretHash
+  }).select("id, room_id, name, created_at").single();
+  if (error) return res.status(500).json({ error: "Failed to create bot." });
+  logEvent("bot_created", req.user.id, { room_id: req.params.id, bot_id: data.id });
+  res.status(201).json({ bot: { id: data.id, roomId: data.room_id, name: data.name, createdAt: data.created_at }, secret }); // shown once
+}));
+
+app.get("/api/rooms/:id/bots", botCreateLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
+  const authz = await requireRoomOwner(req.params.id, req.user.id);
+  if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  const { data, error } = await supabase.from("room_bots").select("id, name, created_at, revoked_at")
+    .eq("room_id", req.params.id).order("created_at", { ascending: false }).limit(50);
+  if (error) return res.status(500).json({ error: "Failed to load bots." });
+  res.json({ bots: (data || []).map(b => ({ id: b.id, name: b.name, createdAt: b.created_at, revokedAt: b.revoked_at })) });
+}));
+
+app.post("/api/rooms/:id/bots/:botId/revoke", botCreateLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
+  const authz = await requireRoomOwner(req.params.id, req.user.id);
+  if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  const botId = req.params.botId;
+  if (!UUID_RE.test(botId)) return res.status(404).json({ error: "Not found." });
+  const { error } = await supabase.from("room_bots").update({ revoked_at: new Date().toISOString() })
+    .eq("id", botId).eq("room_id", req.params.id).is("revoked_at", null);
+  if (error) return res.status(500).json({ error: "Failed to revoke bot." });
+  logEvent("bot_revoked", req.user.id, { room_id: req.params.id, bot_id: botId });
+  res.json({ ok: true });
+}));
+
+app.post("/api/bots/:botId/inbound", botInboundLimiter, asyncHandler(async (req, res) => {
+  if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
+  const botId = req.params.botId;
+  if (!UUID_RE.test(botId)) return res.status(404).json({ error: "Not found." });
+  const secret = String(req.get("x-walltap-bot-secret") || "");
+  if (!secret) return res.status(401).json({ error: "Unauthorized." });
+  const { data: bot, error } = await supabase.from("room_bots").select("id, room_id, name, secret_hash, revoked_at")
+    .eq("id", botId).maybeSingle();
+  if (error || !bot || bot.revoked_at) return res.status(404).json({ error: "Not found." });
+  const expected = String(bot.secret_hash || "");
+  const got = hashSecret(secret);
+  const a = Buffer.from(expected, "hex"); const b = Buffer.from(got, "hex");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(401).json({ error: "Unauthorized." });
+
+  const text = String((req.body && req.body.text) || "").trim().slice(0, 500);
+  if (!text) return res.status(400).json({ error: "Text is required." });
+  const { data: room } = await supabase.from("rooms").select("id,name").eq("id", bot.room_id).is("deleted_at", null).maybeSingle();
+  if (!room) return res.status(404).json({ error: "Not found." });
+
+  const id = crypto.randomUUID();
+  const timestamp = Date.now();
+  const author = `[bot] ${safeBotName(bot.name)}`.slice(0, 60);
+  const { error: insErr } = await supabase.from("posts").insert({
+    id, text, author, author_id: null, room_id: bot.room_id, timestamp, is_bot: true, bot_name: safeBotName(bot.name)
+  });
+  if (insErr) return res.status(500).json({ error: "Failed to post message." });
+  broadcast("room-activity", { roomId: bot.room_id, postId: id, kind: "created" });
+  logEvent("bot_message_created", null, { room_id: bot.room_id, bot_id: botId, post_id: id });
+  queueOutboundWebhooks(bot.room_id, "message.created", { roomId: bot.room_id, postId: id, author, isBot: true }).catch(() => {});
+  res.status(201).json({ ok: true, id });
+}));
+
+function webhookSignature(secret, timestamp, body) { return ssrf.signWebhook(secret, timestamp, body); }
+
+async function queueOutboundWebhooks(roomId, event, payload) {
+  if (!BOTS_ENABLED_SAFE() || !roomId) return;
+  try {
+    const { data: hooks } = await supabase.from("room_webhooks").select("id, room_id, url, secret, enabled, events")
+      .eq("room_id", roomId).eq("enabled", true).limit(20);
+    const targets = (hooks || []).filter(h => String(h.events || "").split(",").map(s => s.trim()).includes(event));
+    for (const hook of targets) {
+      const body = JSON.stringify({ event, timestamp: Date.now(), data: payload });
+      const ts = Date.now();
+      const sig = webhookSignature(hook.secret, ts, body);
+      const headers = { "Content-Type": "application/json", "X-Walltap-Timestamp": String(ts), "X-Walltap-Signature": sig, "X-Walltap-Event": event };
+      let status = "failed"; let lastCode = null; let errMsg = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const result = await ssrf.safeFetch(hook.url, { method: "POST", headers, body }, { timeoutMs: 5000, maxBytes: 64 * 1024 });
+          status = result.ok ? "delivered" : "failed";
+          lastCode = result.status;
+          if (result.ok) break;
+          errMsg = "HTTP error";
+        } catch (e) {
+          errMsg = "Delivery failed";
+        }
+        if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 500));
+      }
+      await supabase.from("webhook_deliveries").insert({
+        webhook_id: hook.id, room_id: roomId, event, status, attempts: status === "delivered" ? 1 : 3,
+        last_code: lastCode, error: errMsg, next_attempt_at: new Date().toISOString()
+      }).catch(() => {});
+    }
+  } catch (_) { /* never fail request */ }
+}
+
+app.post("/api/rooms/:id/webhooks", botCreateLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
+  const authz = await requireRoomOwner(req.params.id, req.user.id);
+  if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  const url = String((req.body && req.body.url) || "").trim();
+  try { await ssrf.assertSafeWebhookUrl(url); } catch (e) { return res.status(400).json({ error: "Invalid webhook URL." }); }
+  const { count } = await supabase.from("room_webhooks").select("id", { count: "exact", head: true }).eq("room_id", req.params.id);
+  if ((count || 0) >= 10) return res.status(409).json({ error: "Webhook limit reached." });
+  const secret = makeSecret("whs_");
+  const events = "message.created";
+  const { data, error } = await supabase.from("room_webhooks").insert({
+    room_id: req.params.id, created_by: req.user.id, url, secret, events, enabled: true
+  }).select("id, url, events, enabled, created_at").single();
+  if (error) return res.status(500).json({ error: "Failed to create webhook." });
+  logEvent("webhook_created", req.user.id, { room_id: req.params.id, webhook_id: data.id });
+  res.status(201).json({ webhook: { id: data.id, url: data.url, events: data.events, enabled: data.enabled, createdAt: data.created_at }, secret }); // shown once
+}));
+
+app.get("/api/rooms/:id/webhooks", botCreateLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
+  const authz = await requireRoomOwner(req.params.id, req.user.id);
+  if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  const { data, error } = await supabase.from("room_webhooks").select("id, url, events, enabled, created_at")
+    .eq("room_id", req.params.id).order("created_at", { ascending: false }).limit(20);
+  if (error) return res.status(500).json({ error: "Failed to load webhooks." });
+  res.json({ webhooks: (data || []).map(w => ({ id: w.id, url: w.url, events: w.events, enabled: w.enabled, createdAt: w.created_at })) });
+}));
+
+app.delete("/api/rooms/:id/webhooks/:webhookId", botCreateLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
+  const authz = await requireRoomOwner(req.params.id, req.user.id);
+  if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  const { webhookId } = req.params;
+  if (!UUID_RE.test(webhookId)) return res.status(404).json({ error: "Not found." });
+  await supabase.from("room_webhooks").delete().eq("id", webhookId).eq("room_id", req.params.id);
+  res.json({ ok: true });
+}));
+
+app.get("/api/rooms/:id/webhooks/:webhookId/deliveries", botCreateLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!BOTS_ENABLED_SAFE()) return res.status(404).json({ error: "Not found." });
+  const authz = await requireRoomOwner(req.params.id, req.user.id);
+  if (!authz.ok) return res.status(authz.status).json({ error: "Not found." });
+  const { webhookId } = req.params;
+  if (!UUID_RE.test(webhookId)) return res.status(404).json({ error: "Not found." });
+  const { data, error } = await supabase.from("webhook_deliveries").select("id, event, status, attempts, last_code, error, created_at")
+    .eq("webhook_id", webhookId).eq("room_id", req.params.id).order("created_at", { ascending: false }).limit(50);
+  if (error) return res.status(500).json({ error: "Failed to load deliveries." });
+  res.json({ deliveries: data || [] });
 }));
 
 // -- LiveKit group calls (room-scoped) ---------------------------------------
@@ -2165,8 +2394,12 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
     }
 
     // Public board: full payload. Rooms: content-free signal only (shared channel).
-    if (roomId) broadcast("room-activity", { roomId, postId: id, kind: "created" });
-    else        broadcast("post-created", newPost);
+    if (roomId) {
+      broadcast("room-activity", { roomId, postId: id, kind: "created" });
+      queueOutboundWebhooks(roomId, "message.created", { roomId, postId: id, author: req.author, isBot: false }).catch(() => {});
+    } else {
+      broadcast("post-created", newPost);
+    }
     // fire-and-forget push notifications (mentions/messages)
     notify.notifyNewPost(supabase, logEvent, newPost, req.author, { roomId, roomName }).catch(() => {});
     res.status(201).json(newPost);
@@ -2463,8 +2696,12 @@ app.post("/api/posts/:id/forward", forwardLimiter, requireAuth, asyncHandler(asy
       }, files.get(newId) || [], { reactions: new Map(), replies: new Map() });
       created.push(post);
 
-      if (target) broadcast("room-activity", { roomId: target, postId: newId, kind: "created" });
-      else broadcast("post-created", post);
+      if (target) {
+        broadcast("room-activity", { roomId: target, postId: newId, kind: "created" });
+        queueOutboundWebhooks(target, "message.created", { roomId: target, postId: newId, author: req.author, isBot: false, forwarded: true }).catch(() => {});
+      } else {
+        broadcast("post-created", post);
+      }
       logEvent("message_forwarded", req.user.id, { source_post_id: source.id, target_room_id: target, file_count: fileCount });
       // Best-effort notification; never fails the request.
       const roomName = target ? (targetRooms.get(target) || {}).name || null : null;
