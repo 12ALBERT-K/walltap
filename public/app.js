@@ -583,15 +583,17 @@ function createPostElement(post) {
   const reactions = renderReactions(post);
   if ((post.reactions || []).length) bubble.appendChild(reactions);
 
-  const picker = document.createElement("div");
-  picker.className = "reaction-picker";
-  REACTION_EMOJIS.forEach(emoji => {
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "reaction-pick"; b.textContent = emoji; b.title = `React ${emoji}`;
-    b.addEventListener("click", () => toggleReaction(post.id, emoji));
-    picker.appendChild(b);
-  });
-  bubble.appendChild(picker);
+  if (!post.encrypted) {
+    const picker = document.createElement("div");
+    picker.className = "reaction-picker";
+    REACTION_EMOJIS.forEach(emoji => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "reaction-pick"; b.textContent = emoji; b.title = `React ${emoji}`;
+      b.addEventListener("click", () => toggleReaction(post.id, emoji));
+      picker.appendChild(b);
+    });
+    bubble.appendChild(picker);
+  }
 
   const meta = document.createElement("div");
   meta.classList.add("post-meta");
@@ -602,7 +604,7 @@ function createPostElement(post) {
   replyBtn.type = "button"; replyBtn.className = "post-action"; replyBtn.textContent = "Reply";
   replyBtn.addEventListener("click", () => setReplyTo(post));
   actions.appendChild(replyBtn);
-  if (isOwn && Date.now() - Number(post.timestamp) <= 10 * 60 * 1000 && post.text) {
+  if (isOwn && !post.encrypted && Date.now() - Number(post.timestamp) <= 10 * 60 * 1000 && post.text) {
     const editBtn = document.createElement("button");
     editBtn.type = "button"; editBtn.className = "post-action"; editBtn.textContent = "Edit";
     editBtn.addEventListener("click", () => startEditPost(post, section));
@@ -767,16 +769,19 @@ function syncOlderControl() {
 }
 
 function feedCacheKey(roomId) { return currentUserId ? `walltap:feed:${currentUserId}:${roomId || "public"}` : ""; }
+// Never persist decrypted secret-room plaintext in localStorage.
+function cacheablePost(post) { return post && post.encrypted ? { ...post, text: "" } : post; }
 function cacheFeedPage(roomId, posts) {
   if (!currentUserId || !Array.isArray(posts)) return;
-  try { localStorage.setItem(feedCacheKey(roomId), JSON.stringify({ at: Date.now(), posts: posts.slice(0, FEED_CACHE_MAX) })); } catch (_) {}
+  const clean = posts.slice(0, FEED_CACHE_MAX).map(cacheablePost);
+  try { localStorage.setItem(feedCacheKey(roomId), JSON.stringify({ at: Date.now(), posts: clean })); } catch (_) {}
 }
 function mergeIntoFeedCache(roomId, fresh, tombstones) {
   const cached = cachedFeedPage(roomId);
   if (!cached) return;
   const byId = new Map(cached.posts.filter(p => p && p.id).map(p => [p.id, p]));
   (tombstones || []).forEach(t => { if (t && t.id) byId.delete(t.id); });
-  (fresh || []).forEach(p => { if (p && p.id) byId.set(p.id, p); });
+  (fresh || []).forEach(p => { if (p && p.id) byId.set(p.id, cacheablePost(p)); });
   const posts = [...byId.values()]
     .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0))
     .slice(0, FEED_CACHE_MAX);
@@ -802,9 +807,10 @@ function purgeUserFeeds(userId) {
     Object.keys(localStorage).filter(k => k.startsWith(prefix)).forEach(k => localStorage.removeItem(k));
   } catch (_) {}
 }
-function renderCachedFeed(roomId) {
+async function renderCachedFeed(roomId) {
   const cached = cachedFeedPage(roomId);
   if (!cached) return false;
+  await decryptPostsForDisplay(cached.posts);
   cached.posts.forEach(post => {
     if (post && post.id && !feed.querySelector(`[data-id="${CSS.escape(post.id)}"]`)) {
       feed.appendChild(createPostElement(post));
@@ -962,7 +968,7 @@ function renderForwardTargets(post) {
   if (!forwardList) return;
   forwardList.innerHTML = "";
   const targets = [{ id: null, name: "Public board", kind: "public" }].concat(
-    (myRooms || []).filter(r => r && r.id).map(r => ({ id: r.id, name: r.name || "Room", kind: "room" }))
+    (myRooms || []).filter(r => r && r.id && r.mode !== "secret").map(r => ({ id: r.id, name: r.name || "Room", kind: "room" }))
   );
   const fromPrivate = !!(post && post.roomId);
   if (forwardWarn) forwardWarn.classList.toggle("show", fromPrivate);
@@ -1216,6 +1222,7 @@ function reactionButton(emoji, label, onClick) {
 function renderQuickReactions(post) {
   msgMenuReactions.classList.remove("palette");
   msgMenuReactions.innerHTML = "";
+  if (post.encrypted) return;
   MENU_REACTIONS.forEach(emoji => {
     msgMenuReactions.appendChild(reactionButton(emoji, `React with ${emoji}`, async () => {
       closeMsgMenu(); await toggleReaction(post.id, emoji);
@@ -1246,7 +1253,7 @@ function buildMenu(post, section) {
   msgMenuItems.innerHTML = "";
   msgMenuItems.appendChild(menuItem("Reply", async () => setReplyTo(post), { icon: "reply" }));
   msgMenuItems.appendChild(menuItem("Copy", async () => copyPostText(post), { icon: "copy" }));
-  if (FORWARD_ON) {
+  if (FORWARD_ON && !post.encrypted) {
     msgMenuItems.appendChild(menuItem("Forward", async () => openForwardModal(post), { icon: "forward" }));
   }
   if (canPinInCurrentRoom()) {
@@ -1257,7 +1264,7 @@ function buildMenu(post, section) {
   msgMenuItems.appendChild(menuItem("Select", async () => enterSelectMode(post), { icon: "select" }));
   msgMenuItems.appendChild(menuDivider());
   if (postIsOwn(post)) {
-    if (canEditPost(post)) msgMenuItems.appendChild(menuItem("Edit", async () => startEditPost(post, section), { icon: "edit" }));
+    if (canEditPost(post) && !post.encrypted) msgMenuItems.appendChild(menuItem("Edit", async () => startEditPost(post, section), { icon: "edit" }));
     msgMenuItems.appendChild(menuItem("Info", async () => showPostInfo(post), { icon: "info" }));
   } else if (REPORTS_ON) {
     msgMenuItems.appendChild(menuItem("Report", async () => reportPost(post), { icon: "report" }));
@@ -1519,6 +1526,7 @@ async function loadOlderPosts() {
     if (epoch !== feedEpoch || roomId !== currentRoomId) return;
 
     const fresh = posts.filter(post => !feed.querySelector(`[data-id="${post.id}"]`));
+    await decryptPostsForDisplay(fresh);
     // Keep the viewport anchored: prepending shifts everything down by the new
     // content height, so compensate or the page jumps under the reader.
     const heightBefore = document.documentElement.scrollHeight;
@@ -1868,7 +1876,7 @@ async function sendQueuedPost(item) {
   return parseJsonSafe(res);
 }
 
-function replacePendingWithPost(post) {
+async function replacePendingWithPost(post) {
   if (!post || !post.id) return;
   localIds.add(post.id);
   removePendingPost(post.id, true);
@@ -1883,6 +1891,7 @@ function replacePendingWithPost(post) {
     return;
   }
   if (feed.querySelector(`[data-id="${CSS.escape(post.id)}"]`)) return;
+  await decryptPostForDisplay(post);
   appendPost(createPostElement(post));
   if (post.roomId && document.visibilityState === "visible") markRoomReadSoon(post.roomId);
 }
@@ -1966,8 +1975,9 @@ async function preparePayloadForSend(payload) {
   const room = roomById(payload.roomId);
   if (!room || room.mode !== "secret" || !SECRET_ROOMS_ON) return payload;
   if (payload.files && payload.files.length) throw new Error("Encrypted attachments are not supported yet in secret rooms.");
-  const enc = await encryptOutgoing(payload.roomId, payload.text || "");
-  return { ...payload, text: "", encrypted: true, ...enc };
+  const postId = payload.id || (window.WalltapOutbox ? WalltapOutbox.newId() : undefined);
+  const enc = await encryptOutgoing(payload.roomId, payload.text || "", postId);
+  return { ...payload, id: postId, text: "", encrypted: true, ...enc };
 }
 
 async function submitPost() {
@@ -2528,6 +2538,7 @@ async function switchRoom(roomId) {
   if (roomId) { const r = roomById(roomId); if (r) r.unread = 0; markRoomReadSoon(roomId, true); loadRoomReadState(roomId); }
   else { publicUnread = 0; if (typingStatus) { typingStatus.textContent = ""; typingStatus.classList.remove("show"); } }
   renderRoomsBar();
+  if (roomId && SECRET_ROOMS_ON) refreshSecretRoomState(roomId).catch(() => {});
   restoreDraft();
   renderCachedFeed(roomId);
   await renderPendingPosts();
@@ -2573,6 +2584,7 @@ async function createRoom() {
     closeRoomsModal();
     await switchRoom(data.room.id);
     openRoomInfo();
+    if (wantSecret) openE2eeBackupModal("backup").catch(() => {});
   } catch (e) { console.error("createRoom failed", e); roomsError.textContent = "Could not create the room."; }
   finally { roomCreateBtn.disabled = false; }
 }
@@ -2617,40 +2629,66 @@ async function handleDeepLinks() {
   }
 }
 
-// ── E2EE secret rooms (MVP) ─────────────────────────────────
+// ── E2EE secret rooms (Phase 5 hardening) ───────────────────
 let e2eeReady = false;
+const e2eeGranted = new Map();       // roomId -> Set("userId:deviceId")
+const e2eeKeyHistory = new Map();    // "roomId:keyId" -> raw room key
+const e2eeUndecrypted = new Map();   // postId -> encrypted post awaiting key access
+const e2eeRefreshing = new Set();
+const e2eeLastRequest = new Map();
+
+function currentSecretKey(roomId) { return e2eeRoomKeys.get(roomId) || null; }
+function archiveE2eeKey(roomId, keyId, rawKey) {
+  if (roomId && keyId && rawKey) e2eeKeyHistory.set(`${roomId}:${keyId}`, rawKey);
+}
+function archivedE2eeKey(roomId, keyId) {
+  return keyId ? (e2eeKeyHistory.get(`${roomId}:${keyId}`) || null) : null;
+}
+function isSecretRoom(roomId) {
+  const r = roomById(roomId);
+  return !!(r && r.mode === "secret");
+}
+
 async function ensureE2eeReady() {
   if (!SECRET_ROOMS_ON || e2eeReady || !window.WalltapE2EE) return e2eeReady;
   try {
     const rec = await window.WalltapE2EE.ensureDeviceKeypair();
-    await apiFetch("/api/e2ee/keys", {
+    const res = await apiFetch("/api/e2ee/keys", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ deviceId: window.WalltapE2EE.getDeviceId(), publicJwk: rec.publicJwk, keyType: "ecdh-p256" })
+      body: JSON.stringify({ deviceId: window.WalltapE2EE.getDeviceId(), publicJwk: rec.publicJwk })
     });
+    if (!res.ok) return false;
     e2eeReady = true;
   } catch (e) { console.error("E2EE init failed:", e); }
   return e2eeReady;
 }
 
-async function ensureRoomKey(roomId) {
-  if (!SECRET_ROOMS_ON || !roomId || !window.WalltapE2EE) return null;
-  if (e2eeRoomKeys.has(roomId)) return e2eeRoomKeys.get(roomId);
-  await ensureE2eeReady();
-  const deviceId = window.WalltapE2EE.getDeviceId();
-  const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/keys?deviceId=${encodeURIComponent(deviceId)}`);
+async function e2eeKeyState(roomId) {
+  const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/keys?deviceId=${encodeURIComponent(window.WalltapE2EE.getDeviceId())}`);
   if (!res.ok) return null;
-  const data = await parseJsonSafe(res).catch(() => ({}));
-  const wraps = Array.isArray(data.wraps) ? data.wraps : [];
-  const wrap = wraps[0];
+  return parseJsonSafe(res).catch(() => null);
+}
+
+async function ensureRoomKey(roomId, force = false) {
+  if (!SECRET_ROOMS_ON || !roomId || !window.WalltapE2EE) return null;
+  const cached = e2eeRoomKeys.get(roomId);
+  if (cached && !force) return cached;
+  await ensureE2eeReady();
+  const state = await e2eeKeyState(roomId);
+  if (!state || !state.activeKeyId) return null;
+  const deviceId = window.WalltapE2EE.getDeviceId();
+  const wraps = Array.isArray(state.wraps) ? state.wraps : [];
+  const wrap = wraps.find(w => (w.key_id || w.keyId) === state.activeKeyId && w.recipient_device_id === deviceId)
+    || wraps.find(w => (w.key_id || w.keyId) === state.activeKeyId);
   if (!wrap) return null;
   const rec = await window.WalltapE2EE.ensureDeviceKeypair();
   try {
-    const key = await window.WalltapE2EE.unwrapRoomKey(wrap, rec.privateJwk);
-    const entry = { keyId: wrap.key_id || wrap.keyId, key };
+    const rawKey = await window.WalltapE2EE.unwrapRoomKey(wrap, rec.privateJwk);
+    const entry = { keyId: state.activeKeyId, key: rawKey };
+    archiveE2eeKey(roomId, entry.keyId, rawKey);
     e2eeRoomKeys.set(roomId, entry);
     return entry;
-  } catch (e) {
-    console.error("unwrap failed", e);
+  } catch (_) {
     return null;
   }
 }
@@ -2660,41 +2698,226 @@ async function createSecretRoomKey(roomId) {
   const deviceId = window.WalltapE2EE.getDeviceId();
   const rec = await window.WalltapE2EE.ensureDeviceKeypair();
   const roomKey = await window.WalltapE2EE.createRoomKey();
-  const keyId = "k_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+  const keyId = window.WalltapE2EE.newKeyId();
   const wrapped = await window.WalltapE2EE.wrapRoomKey(roomKey, rec.publicJwk);
   const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/keys`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ senderDeviceId: deviceId, wraps: [{ keyId, recipientUserId: currentUserId, recipientDeviceId: deviceId, ...wrapped }] })
+    body: JSON.stringify({
+      activate: true, senderDeviceId: deviceId,
+      wraps: [{ keyId, recipientUserId: currentUserId, recipientDeviceId: deviceId, ...wrapped }]
+    })
   });
   if (!res.ok) throw new Error("Failed to store room key");
+  archiveE2eeKey(roomId, keyId, roomKey);
   e2eeRoomKeys.set(roomId, { keyId, key: roomKey });
+  e2eeGranted.set(roomId, new Set([`${currentUserId}:${deviceId}`]));
   return { keyId, key: roomKey };
 }
 
-async function encryptOutgoing(roomId, text) {
+async function memberPublicKeys(roomId) {
+  const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/member-keys`);
+  if (!res.ok) return [];
+  const data = await parseJsonSafe(res).catch(() => ({}));
+  return Array.isArray(data.keys) ? data.keys : [];
+}
+
+async function grantSecretRoomKeys(roomId, state) {
+  const entry = currentSecretKey(roomId);
+  if (!entry || !state || !state.activeKeyId || entry.keyId !== state.activeKeyId) return;
+  const keys = await memberPublicKeys(roomId);
+  if (!keys.length) return;
+  if (!e2eeGranted.has(roomId)) e2eeGranted.set(roomId, new Set());
+  const granted = e2eeGranted.get(roomId);
+  const missing = keys.filter(k => !granted.has(`${k.user_id}:${k.device_id}`));
+  if (!missing.length) return;
+  const wraps = [];
+  for (const k of missing) {
+    const wrapped = await window.WalltapE2EE.wrapRoomKey(entry.key, k.public_jwk);
+    wraps.push({
+      keyId: entry.keyId, recipientUserId: k.user_id, recipientDeviceId: k.device_id, ...wrapped
+    });
+  }
+  const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/keys`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ senderDeviceId: window.WalltapE2EE.getDeviceId(), keyId: entry.keyId, wraps })
+  });
+  if (res.ok) {
+    // Only mark wraps as granted when the server still has the same active key.
+    const after = await e2eeKeyState(roomId).catch(() => null);
+    if (!after || after.activeKeyId === entry.keyId) {
+      for (const k of missing) granted.add(`${k.user_id}:${k.device_id}`);
+    }
+  }
+}
+
+async function rotateSecretRoomKey(roomId, state) {
+  const entry = currentSecretKey(roomId);
+  if (!entry || !state || !state.rotationNeeded || entry.keyId !== state.activeKeyId) return;
+  const room = roomById(roomId);
+  if (!room || room.role !== "owner") return;
+  const keys = await memberPublicKeys(roomId);
+  if (!keys.length) return;
+  const newKey = await window.WalltapE2EE.createRoomKey();
+  const newKeyId = window.WalltapE2EE.newKeyId();
+  const wraps = [];
+  for (const k of keys) {
+    const wrapped = await window.WalltapE2EE.wrapRoomKey(newKey, k.public_jwk);
+    wraps.push({ keyId: newKeyId, recipientUserId: k.user_id, recipientDeviceId: k.device_id, ...wrapped });
+  }
+  if (!wraps.some(w => w.recipientUserId === currentUserId)) {
+    const rec = await window.WalltapE2EE.ensureDeviceKeypair();
+    const wrapped = await window.WalltapE2EE.wrapRoomKey(newKey, rec.publicJwk);
+    wraps.push({
+      keyId: newKeyId, recipientUserId: currentUserId, recipientDeviceId: window.WalltapE2EE.getDeviceId(), ...wrapped
+    });
+  }
+  const res = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/rotate`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ newKeyId, senderDeviceId: window.WalltapE2EE.getDeviceId(), wraps })
+  });
+  if (!res.ok) return;
+  archiveE2eeKey(roomId, newKeyId, newKey);
+  e2eeRoomKeys.set(roomId, { keyId: newKeyId, key: newKey });
+  e2eeGranted.set(roomId, new Set(wraps.map(w => `${w.recipientUserId}:${w.recipientDeviceId}`)));
+  showToast("Encryption key rotated for this room.");
+}
+
+async function refreshSecretRoomState(roomId) {
+  if (!SECRET_ROOMS_ON || !roomId || !isSecretRoom(roomId) || !window.WalltapE2EE) return;
+  if (e2eeRefreshing.has(roomId)) return;
+  e2eeRefreshing.add(roomId);
+  try {
+    if (!(await ensureE2eeReady())) return;
+    const state = await e2eeKeyState(roomId);
+    if (!state) return;
+    if (state.rotationNeeded) {
+      if (!currentSecretKey(roomId)) await ensureRoomKey(roomId, true);
+      await rotateSecretRoomKey(roomId, state);
+    }
+    const entry = await ensureRoomKey(roomId);
+    if (entry) {
+      await grantSecretRoomKeys(roomId, state);
+      await retryUndecryptedPosts(roomId);
+    } else {
+      const last = e2eeLastRequest.get(roomId) || 0;
+      if (Date.now() - last > 10_000) {
+        e2eeLastRequest.set(roomId, Date.now());
+        await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/key-request`, { method: "POST" }).catch(() => {});
+      }
+    }
+    updateE2eeRoomStatus(roomId);
+  } catch (_) {} finally {
+    e2eeRefreshing.delete(roomId);
+  }
+}
+
+function updateE2eeRoomStatus(roomId) {
+  const box = document.getElementById("e2ee-room-box");
+  const status = document.getElementById("e2ee-room-status");
+  if (!box || !status) return;
+  const secret = isSecretRoom(roomId);
+  box.style.display = (SECRET_ROOMS_ON && secret) ? "" : "none";
+  if (!secret) return;
+  const hasKey = !!currentSecretKey(roomId);
+  status.textContent = hasKey
+    ? "Active. Messages are encrypted on this device. Save a backup before resetting your password."
+    : "Waiting for key access — an existing member on another device must grant you the room key.";
+  if (roomInfoExport) roomInfoExport.style.display = (EXPORT_ON && !secret) ? "" : "none";
+  if (roomInfoGroupCall) roomInfoGroupCall.style.display = GROUP_CALLS_ON ? "" : "none";
+}
+
+async function encryptOutgoing(roomId, text, postId) {
   const entry = await ensureRoomKey(roomId);
-  if (!entry) throw new Error("Missing room key. Open the room on a device that has the key.");
-  const env = await window.WalltapE2EE.encryptText(entry.key, text, { roomId, keyId: entry.keyId, v: 1 });
+  if (!entry) throw new Error("Missing room key. Waiting for another member to grant access.");
+  const aad = window.WalltapE2EE.aadForPost({
+    encVersion: 1, roomId, keyId: entry.keyId, id: postId, authorId: currentUserId
+  });
+  const env = await window.WalltapE2EE.encryptText(entry.key, text, aad);
   return { ciphertext: env.ciphertext, nonce: env.nonce, key_id: entry.keyId, enc_version: env.encVersion };
 }
 
 async function decryptPostForDisplay(post) {
   if (!post || !post.encrypted) return post;
-  if (!SECRET_ROOMS_ON || !window.WalltapE2EE || !post.roomId) { post.text = "[Encrypted message]"; return post; }
+  if (!SECRET_ROOMS_ON || !window.WalltapE2EE || !post.roomId) { post.text = "🔒 Encrypted message"; return post; }
   try {
-    const entry = await ensureRoomKey(post.roomId);
-    if (!entry) { post.text = "🔒 Encrypted message (key not available on this device)"; return post; }
-    post.text = await window.WalltapE2EE.decryptText(entry.key, post, { roomId: post.roomId, keyId: post.keyId || entry.keyId, v: 1 });
+    let key = archivedE2eeKey(post.roomId, post.keyId)
+      || (currentSecretKey(post.roomId) && currentSecretKey(post.roomId).keyId === post.keyId ? currentSecretKey(post.roomId).key : null);
+    if (!key) {
+      const entry = await ensureRoomKey(post.roomId);
+      if (entry && entry.keyId === post.keyId) key = entry.key;
+    }
+    if (!key) {
+      post.text = "🔒 Encrypted message (key not available on this device)";
+      e2eeUndecrypted.set(post.id, post);
+      return post;
+    }
+    post.text = await window.WalltapE2EE.decryptText(key, post, window.WalltapE2EE.aadForPost(post));
+    e2eeUndecrypted.delete(post.id);
   } catch (_) {
     post.text = "🔒 Encrypted message (cannot decrypt on this device)";
+    e2eeUndecrypted.set(post.id, post);
   }
   return post;
+}
+
+async function retryUndecryptedPosts(roomId) {
+  if (!e2eeUndecrypted.size) return;
+  for (const [id, post] of [...e2eeUndecrypted]) {
+    if (post.roomId !== roomId) continue;
+    await decryptPostForDisplay(post);
+    const el = feed.querySelector(`[data-id="${CSS.escape(id)}"] .post-text`);
+    if (el && !post.text.startsWith("🔒")) el.textContent = post.text;
+  }
 }
 
 async function decryptPostsForDisplay(posts) {
   if (!Array.isArray(posts)) return posts;
   for (const p of posts) await decryptPostForDisplay(p);
   return posts;
+}
+
+async function openE2eeBackupModal(mode) {
+  const overlay = document.getElementById("e2ee-backup-overlay");
+  const title = document.getElementById("e2ee-backup-title");
+  const help = document.getElementById("e2ee-backup-help");
+  const text = document.getElementById("e2ee-backup-text");
+  const download = document.getElementById("e2ee-backup-download");
+  const apply = document.getElementById("e2ee-backup-apply");
+  const err = document.getElementById("e2ee-backup-err");
+  if (!overlay || !text) return;
+  err.textContent = "";
+  if (mode === "backup") {
+    title.textContent = "Encryption backup key";
+    help.textContent = "Save this private key somewhere safe. If you reset your password with a recovery code, you can restore access to your secret rooms on a new device with this backup. Anyone with this backup can read your secret-room messages.";
+    text.value = await window.WalltapE2EE.exportBackup();
+    text.readOnly = true;
+    download.style.display = "";
+    apply.textContent = "Copy";
+    apply.onclick = async () => {
+      try { await navigator.clipboard.writeText(text.value); err.textContent = "Copied to clipboard."; }
+      catch (_) { text.select(); err.textContent = "Select and copy the key above."; }
+    };
+  } else {
+    title.textContent = "Restore encryption backup";
+    help.textContent = "Paste your Walltap encryption backup key. This restores this device's identity so existing secret-room key wraps addressed to it can be decrypted.";
+    text.value = "";
+    text.readOnly = false;
+    download.style.display = "none";
+    apply.textContent = "Restore";
+    apply.onclick = async () => {
+      try {
+        await window.WalltapE2EE.importBackup(text.value);
+        e2eeReady = false;
+        e2eeRoomKeys.clear();
+        e2eeGranted.clear();
+        await ensureE2eeReady();
+        await refreshSecretRoomState(currentRoomId);
+        overlay.style.display = "none";
+        showToast("Encryption backup restored.");
+      } catch (e) { err.textContent = e.message || "Invalid backup."; }
+    };
+  }
+  overlay.style.display = "flex";
 }
 
 // ── Group calls (LiveKit, room-scoped) ──────────────────────
@@ -2885,7 +3108,9 @@ async function openRoomInfo() {
   roomInfoRotate.style.display = r.role === "owner" ? "" : "none";
   roomInfoDelete.style.display = r.role === "owner" ? "" : "none";
   if (roomInfoGroupCall) roomInfoGroupCall.style.display = GROUP_CALLS_ON ? "" : "none";
-  if (roomInfoExport) roomInfoExport.style.display = EXPORT_ON ? "" : "none";
+  if (roomInfoExport) roomInfoExport.style.display = (EXPORT_ON && r.mode !== "secret") ? "" : "none";
+  if (SECRET_ROOMS_ON && r.mode === "secret") refreshSecretRoomState(r.id).catch(() => {});
+  updateE2eeRoomStatus(r.id);
   roomInfoError.textContent = "";
   roomInfoCopy.textContent = "Copy invite link";
   if (roomInfoMute) roomInfoMute.value = isRoomMuted(r.id) ?
@@ -3031,6 +3256,12 @@ async function handleRoomActivity(payload) {
     return;
   }
   if (!room) return;
+  if (["member-joined", "key-grant-needed", "keys-updated", "key-rotated", "key-rotation-needed"].includes(payload.kind)) {
+    if (room.mode === "secret") {
+      e2eeRoomKeys.delete(payload.roomId);
+      refreshSecretRoomState(payload.roomId).catch(() => {});
+    }
+  }
   if (payload.kind === "created") {
     if (localIds.has(payload.postId)) { localIds.delete(payload.postId); return; }
     if (payload.roomId !== currentRoomId) {
@@ -3043,7 +3274,7 @@ async function handleRoomActivity(payload) {
     try {
       const res = await apiFetch(`/api/posts/${payload.postId}`);
       if (!res.ok) return;
-      const post = await parseJsonSafe(res);
+      const post = await decryptPostForDisplay(await parseJsonSafe(res));
       if (epoch !== feedEpoch || currentRoomId !== payload.roomId) return;
       appendPost(createPostElement(post));
       if (document.visibilityState === "visible") markRoomReadSoon(payload.roomId);
@@ -3061,7 +3292,7 @@ async function handleRoomActivity(payload) {
       try {
         const res = await apiFetch(`/api/posts/${payload.postId}`);
         if (!res.ok) return;
-        const post = await parseJsonSafe(res);
+        const post = await decryptPostForDisplay(await parseJsonSafe(res));
         const section = feed.querySelector(`[data-id="${CSS.escape(payload.postId)}"]`);
         if (section) { section.replaceWith(createPostElement(post)); applyReadReceipts(payload.roomId); }
       } catch (_) {}
@@ -3330,7 +3561,14 @@ function enterRecoveryMode() {
 }
 
 function enterApp() {
-  if (SECRET_ROOMS_ON) ensureE2eeReady().catch(() => {});
+  const secretToggle = document.getElementById("room-secret-toggle");
+  if (secretToggle && secretToggle.closest("label")) {
+    secretToggle.closest("label").style.display = SECRET_ROOMS_ON ? "" : "none";
+  }
+  if (SECRET_ROOMS_ON) {
+    ensureE2eeReady().catch(() => {});
+    if (currentRoomId) refreshSecretRoomState(currentRoomId).catch(() => {});
+  }
   authOverlay.classList.add("hidden");
   headerUser.textContent = currentUser || "";
   if (notifyBtn) notifyBtn.style.display = "";
@@ -4972,7 +5210,7 @@ window.addEventListener("walltap:outbox-sent", (e) => {
     flushOutbox();
     return;
   }
-  replacePendingWithPost(e.detail && e.detail.post);
+  replacePendingWithPost(e.detail && e.detail.post).catch(() => {});
   showToast("Queued message sent.");
   flushOutbox();
 });
@@ -5060,6 +5298,26 @@ if (roomInfoExport) roomInfoExport.addEventListener('click', async () => {
   } catch (_) { if (roomInfoError) roomInfoError.textContent = "Export failed."; }
 });
 if (roomInfoMute) roomInfoMute.addEventListener('change', () => setRoomMute(roomInfoMute.value));
+if (SECRET_ROOMS_ON) {
+  const backupBtn = document.getElementById("e2ee-backup-btn");
+  const restoreBtn = document.getElementById("e2ee-restore-btn");
+  const backupOverlay = document.getElementById("e2ee-backup-overlay");
+  const backupClose = document.getElementById("e2ee-backup-close");
+  const backupDownload = document.getElementById("e2ee-backup-download");
+  if (backupBtn) backupBtn.addEventListener('click', () => openE2eeBackupModal('backup').catch(() => {}));
+  if (restoreBtn) restoreBtn.addEventListener('click', () => openE2eeBackupModal('restore').catch(() => {}));
+  if (backupClose && backupOverlay) backupClose.addEventListener('click', () => { backupOverlay.style.display = "none"; });
+  if (backupOverlay) backupOverlay.addEventListener('click', (e) => { if (e.target === backupOverlay) backupOverlay.style.display = "none"; });
+  if (backupDownload) backupDownload.addEventListener('click', () => {
+    const val = document.getElementById("e2ee-backup-text")?.value || "";
+    const blob = new Blob([val], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = "walltap-encryption-backup.json";
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  });
+}
 if (roomInfoGroupCall) roomInfoGroupCall.addEventListener('click', () => { joinGroupCall().catch(() => {}); });
 if (groupCallClose) groupCallClose.addEventListener('click', () => { leaveGroupCall().catch(() => {}); });
 if (groupCallLeave) groupCallLeave.addEventListener('click', () => { leaveGroupCall().catch(() => {}); });

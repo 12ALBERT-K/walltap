@@ -77,7 +77,15 @@ const EXPORT_ENABLED = flagEnabled("export_transcript", "EXPORT_TRANSCRIPT_ENABL
 const MEDIA_PREVIEWS_ENABLED = flagEnabled("media_previews", "MEDIA_PREVIEWS_ENABLED");
 const BOTS_ENABLED = flagEnabled("bots", "BOTS_ENABLED"); // default off (risky)
 const ADMIN_MODERATION_ENABLED = flagEnabled("admin_moderation", "ADMIN_MODERATION_ENABLED");
-const SECRET_ROOMS_ENABLED = flagEnabled("secret_rooms", "SECRET_ROOMS_ENABLED"); // default off
+// Opt-in experimental capability: off unless explicitly enabled.
+function flagDefaultOff(...names) {
+  for (const name of names) {
+    const value = process.env[name];
+    if (value !== undefined) return !/^(0|false|off|no)$/i.test(String(value).trim());
+  }
+  return false;
+}
+const SECRET_ROOMS_ENABLED = flagDefaultOff("secret_rooms", "SECRET_ROOMS_ENABLED"); // default off
 // LiveKit group calls (room-scoped). Requires LIVEKIT_* env vars; never logged.
 const LIVEKIT_URL = String(process.env.LIVEKIT_URL || "").trim();
 const LIVEKIT_API_KEY = String(process.env.LIVEKIT_API_KEY || "").trim();
@@ -278,6 +286,7 @@ const SCHEMA_SQL = `
     recipient_user_id   uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
     recipient_device_id text NOT NULL,
     ephemeral_pub_jwk   jsonb NOT NULL,
+    wrap_salt           text,
     wrapped_key         text NOT NULL,
     wrap_iv             text NOT NULL,
     sender_device_id    text,
@@ -285,6 +294,7 @@ const SCHEMA_SQL = `
     UNIQUE (room_id, key_id, recipient_user_id, recipient_device_id)
   );
   ALTER TABLE room_key_wraps ADD COLUMN IF NOT EXISTS ephemeral_pub_jwk jsonb;
+  ALTER TABLE room_key_wraps ADD COLUMN IF NOT EXISTS wrap_salt text;
   CREATE INDEX IF NOT EXISTS room_key_wraps_room_idx ON room_key_wraps(room_id);
   CREATE INDEX IF NOT EXISTS room_key_wraps_recipient_idx ON room_key_wraps(recipient_user_id, room_id);
   ALTER TABLE room_key_wraps ENABLE ROW LEVEL SECURITY;
@@ -293,6 +303,8 @@ const SCHEMA_SQL = `
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS bot_name text;
   -- Phase 5 (opt-in E2EE secret rooms). Ciphertext only; server never stores plaintext keys.
   ALTER TABLE rooms ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'normal';
+  ALTER TABLE rooms ADD COLUMN IF NOT EXISTS active_key_id text;
+  ALTER TABLE rooms ADD COLUMN IF NOT EXISTS rotation_needed boolean NOT NULL DEFAULT false;
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS encrypted boolean NOT NULL DEFAULT false;
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS ciphertext text;
   ALTER TABLE posts ADD COLUMN IF NOT EXISTS nonce text;
@@ -739,6 +751,11 @@ app.get("/manifest.webmanifest", (req, res) => {
   res.sendFile(path.join(__dirname, "public", "manifest.webmanifest"));
 });
 
+app.get("/e2ee-crypto.js", (req, res) => {
+  res.type("application/javascript");
+  res.sendFile(path.join(__dirname, "lib", "e2ee-crypto.js"));
+});
+
 app.use(express.static(path.join(__dirname, "public")));
 
 // Public client config — the browser only ever sees the anon key.
@@ -1111,7 +1128,7 @@ async function membershipOf(roomId, userId) {
     .eq("room_id", roomId).eq("user_id", userId).maybeSingle();
   if (error || !m) return null;
   const { data: room } = await supabase
-    .from("rooms").select("id, name, owner_id, invite_code, mode")
+    .from("rooms").select("id, name, owner_id, invite_code, mode, active_key_id, rotation_needed")
     .eq("id", roomId).is("deleted_at", null).maybeSingle();
   if (!room) return null;
   return { ...m, room };
@@ -1541,11 +1558,11 @@ app.get("/api/search", searchLimiter, requireAuth, asyncHandler(async (req, res)
   const where = `p.deleted_at IS NULL
     AND p.search_tsv @@ websearch_to_tsquery('simple', $1)
     AND NOT EXISTS (SELECT 1 FROM post_hidden h WHERE h.post_id = p.id AND h.user_id = $2)
+    AND NOT EXISTS (SELECT 1 FROM rooms r WHERE r.id = p.room_id AND r.mode = 'secret')
     AND ${scope}`;
 
   const sql = `
     SELECT p.id, p.author_id, p.author, p.text, p.timestamp, p.room_id, p.reply_to, p.edited_at, p.is_bot, p.bot_name,
-           p.encrypted, p.ciphertext, p.nonce, p.key_id, p.enc_version,
            ts_rank_cd(p.search_tsv, websearch_to_tsquery('simple', $1)) AS rank
     FROM posts p
     WHERE ${where}
@@ -1560,7 +1577,7 @@ app.get("/api/search", searchLimiter, requireAuth, asyncHandler(async (req, res)
     const posts = await Promise.all(rows.map(r => rowToPost({
       id: r.id, author_id: r.author_id, author: r.author, text: r.text, timestamp: Number(r.timestamp),
       room_id: r.room_id, reply_to: r.reply_to, edited_at: r.edited_at, is_bot: r.is_bot, bot_name: r.bot_name,
-      encrypted: r.encrypted, ciphertext: r.ciphertext, nonce: r.nonce, key_id: r.key_id, enc_version: r.enc_version
+      encrypted: false, ciphertext: null, nonce: null, key_id: null, enc_version: null
     }, filesByPost.get(r.id) || [], { reactions: reactionsByPost, replies: replyTargets })));
 
     logEvent("search_used", req.user.id, { scope: roomId ? "room" : "all", results: posts.length });
@@ -1806,15 +1823,56 @@ app.get("/api/rooms/:id/webhooks/:webhookId/deliveries", botCreateLimiter, requi
 // No private keys, no plaintext room keys, no plaintext message content.
 const e2eeLimiter = rateLimit({ windowMs: 60 * 1000, max: 60 });
 
+function validPublicJwk(jwk) {
+  return !!(jwk && typeof jwk === "object" && jwk.kty === "EC" && jwk.crv === "P-256"
+    && /^[A-Za-z0-9_-]{10,200}$/.test(String(jwk.x || ""))
+    && /^[A-Za-z0-9_-]{10,200}$/.test(String(jwk.y || ""))
+    && JSON.stringify(jwk).length <= 8000);
+}
+
+async function parseKeyWraps(roomId, wraps, senderDeviceId, requiredKeyId) {
+  if (!Array.isArray(wraps) || !wraps.length) return { status: 400, error: "No key wraps provided." };
+  if (wraps.length > 200) return { status: 400, error: "Too many key wraps." };
+  const rows = [];
+  const memberCache = new Map();
+  for (const w of wraps) {
+    const keyId = String(w.keyId || "").slice(0, 120);
+    const recipientUserId = String(w.recipientUserId || "");
+    const recipientDeviceId = String(w.recipientDeviceId || "").slice(0, 120);
+    const wrappedKey = String(w.wrappedKey || "");
+    const wrapIv = String(w.wrapIv || "");
+    const wrapSalt = w.wrapSalt ? String(w.wrapSalt).slice(0, 500) : null;
+    const ephemeralPubJwk = w.ephemeralPubJwk;
+    if (!/^[A-Za-z0-9_-]{4,120}$/.test(keyId) || (requiredKeyId && keyId !== requiredKeyId)
+      || !UUID_RE.test(recipientUserId) || !/^[A-Za-z0-9_-]{4,120}$/.test(recipientDeviceId)
+      || !/^[A-Za-z0-9_-]{8,20000}$/.test(wrappedKey) || !/^[A-Za-z0-9_-]{8,500}$/.test(wrapIv)
+      || (wrapSalt && !/^[A-Za-z0-9_-]{8,500}$/.test(wrapSalt))
+      || !validPublicJwk(ephemeralPubJwk)) {
+      return { status: 400, error: "Invalid key wrap." };
+    }
+    // Only allow wrapping to current room members (removed members get no keys).
+    if (!memberCache.has(recipientUserId)) {
+      memberCache.set(recipientUserId, !!(await membershipOf(roomId, recipientUserId)));
+    }
+    if (!memberCache.get(recipientUserId)) return { status: 404, error: "Not found." };
+    rows.push({
+      room_id: roomId, key_id: keyId, recipient_user_id: recipientUserId, recipient_device_id: recipientDeviceId,
+      ephemeral_pub_jwk: ephemeralPubJwk, wrap_salt: wrapSalt, wrapped_key: wrappedKey, wrap_iv: wrapIv,
+      sender_device_id: String(senderDeviceId || "").slice(0, 120) || null
+    });
+  }
+  return { rows };
+}
+
 app.post("/api/e2ee/keys", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
   if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
   const deviceId = String((req.body && req.body.deviceId) || "").trim().slice(0, 120);
   const publicJwk = (req.body && req.body.publicJwk) || null;
-  const keyType = String((req.body && req.body.keyType) || "ecdh-p256").slice(0, 40);
-  if (!deviceId || !publicJwk || typeof publicJwk !== "object") return res.status(400).json({ error: "Invalid key payload." });
-  if (JSON.stringify(publicJwk).length > 8000) return res.status(400).json({ error: "Invalid key payload." });
+  if (!/^[A-Za-z0-9_-]{4,120}$/.test(deviceId) || !validPublicJwk(publicJwk)) {
+    return res.status(400).json({ error: "Invalid key payload." });
+  }
   const { error } = await supabase.from("user_device_keys").upsert({
-    user_id: req.user.id, device_id: deviceId, public_jwk: publicJwk, key_type: keyType, revoked_at: null
+    user_id: req.user.id, device_id: deviceId, public_jwk: publicJwk, key_type: "ecdh-p256", revoked_at: null
   }, { onConflict: "user_id,device_id" });
   if (error) return res.status(500).json({ error: "Failed to store key." });
   res.json({ ok: true });
@@ -1836,40 +1894,103 @@ app.get("/api/rooms/:id/member-keys", e2eeLimiter, requireAuth, asyncHandler(asy
   res.json({ keys: keys || [] });
 }));
 
+app.post("/api/rooms/:id/key-request", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
+  const roomId = req.params.id;
+  if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
+  const member = await membershipOf(roomId, req.user.id);
+  if (!member || member.room.mode !== "secret") return res.status(404).json({ error: "Not found." });
+  broadcast("room-activity", { roomId, kind: "key-grant-needed", userId: req.user.id });
+  res.json({ activeKeyId: member.room.active_key_id || null, rotationNeeded: !!member.room.rotation_needed });
+}));
+
 app.post("/api/rooms/:id/keys", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
   if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
   const roomId = req.params.id;
   if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
   const member = await membershipOf(roomId, req.user.id);
-  if (!member) return res.status(404).json({ error: "Not found." });
-  const wraps = Array.isArray(req.body && req.body.wraps) ? req.body.wraps.slice(0, 200) : [];
-  if (!wraps.length) return res.status(400).json({ error: "No key wraps provided." });
-  const rows = [];
-  for (const w of wraps) {
-    const keyId = String(w.keyId || "").slice(0, 120);
-    const recipientUserId = String(w.recipientUserId || "");
-    const recipientDeviceId = String(w.recipientDeviceId || "").slice(0, 120);
-    const wrappedKey = String(w.wrappedKey || "");
-    const wrapIv = String(w.wrapIv || "");
-    const ephemeralPubJwk = w.ephemeralPubJwk;
-    if (!keyId || !UUID_RE.test(recipientUserId) || !recipientDeviceId || !wrappedKey || !wrapIv || !ephemeralPubJwk || typeof ephemeralPubJwk !== "object") {
-      return res.status(400).json({ error: "Invalid key wrap." });
-    }
-    if (wrappedKey.length > 20000 || wrapIv.length > 500 || JSON.stringify(ephemeralPubJwk).length > 8000) {
-      return res.status(400).json({ error: "Invalid key wrap." });
-    }
-    // Only allow wrapping for current room members.
-    const targetMember = await membershipOf(roomId, recipientUserId);
-    if (!targetMember) return res.status(404).json({ error: "Not found." });
-    rows.push({
-      room_id: roomId, key_id: keyId, recipient_user_id: recipientUserId, recipient_device_id: recipientDeviceId,
-      ephemeral_pub_jwk: ephemeralPubJwk, wrapped_key: wrappedKey, wrap_iv: wrapIv,
-      sender_device_id: String((req.body && req.body.senderDeviceId) || "").slice(0, 120) || null
-    });
+  if (!member || member.room.mode !== "secret") return res.status(404).json({ error: "Not found." });
+  const activate = !!(req.body && req.body.activate);
+  const activeKeyId = member.room.active_key_id || null;
+  if (activeKeyId && req.body && req.body.keyId && String(req.body.keyId) !== activeKeyId) {
+    return res.status(409).json({ error: "Key generation mismatch." });
   }
-  const { error } = await supabase.from("room_key_wraps").upsert(rows, { onConflict: "room_id,key_id,recipient_user_id,recipient_device_id" });
+  const parsed = await parseKeyWraps(roomId, req.body && req.body.wraps,
+    req.body && req.body.senderDeviceId, activeKeyId);
+  if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+  // Initial activation requires the creator to hold a wrap for that same key.
+  if (activate && activeKeyId) return res.status(409).json({ error: "Room key already active." });
+  if (activate && new Set(parsed.rows.map(r => r.key_id)).size !== 1) {
+    return res.status(400).json({ error: "Activation requires a single key generation." });
+  }
+  if (activate && !parsed.rows.some(r => r.recipient_user_id === req.user.id)) {
+    return res.status(400).json({ error: "Creator needs a wrap for themselves." });
+  }
+  const { error } = await supabase.from("room_key_wraps")
+    .upsert(parsed.rows, { onConflict: "room_id,key_id,recipient_user_id,recipient_device_id" });
   if (error) return res.status(500).json({ error: "Failed to store key wraps." });
-  res.json({ ok: true, count: rows.length });
+  if (activate && !activeKeyId) {
+    const { data: activated, error: upErr } = await supabase.from("rooms")
+      .update({ active_key_id: parsed.rows[0].key_id, rotation_needed: false })
+      .eq("id", roomId).is("active_key_id", null).select("id").maybeSingle();
+    if (upErr) return res.status(500).json({ error: "Failed to activate room key." });
+    if (!activated) return res.status(409).json({ error: "Key generation mismatch." });
+  }
+  broadcast("room-activity", { roomId, kind: "keys-updated" });
+  res.json({ ok: true, count: parsed.rows.length, activeKeyId: activeKeyId || parsed.rows[0].key_id });
+}));
+
+app.post("/api/rooms/:id/rotate", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
+  const roomId = req.params.id;
+  if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
+  const member = await membershipOf(roomId, req.user.id);
+  if (!member || member.room.mode !== "secret" || !member.room.active_key_id) {
+    return res.status(404).json({ error: "Not found." });
+  }
+  if (member.role !== "owner" && member.room.owner_id !== req.user.id) {
+    return res.status(403).json({ error: "Only the room owner can rotate the encryption key." });
+  }
+  // Proof of key possession: caller must already hold a wrap for the active key.
+  const { data: ownWrap } = await supabase.from("room_key_wraps")
+    .select("id").eq("room_id", roomId).eq("key_id", member.room.active_key_id)
+    .eq("recipient_user_id", req.user.id).limit(1);
+  if (!ownWrap || !ownWrap.length) return res.status(403).json({ error: "Only a member with the current room key can rotate it." });
+
+  const newKeyId = String((req.body && req.body.newKeyId) || "").slice(0, 120);
+  if (!/^[A-Za-z0-9_-]{4,120}$/.test(newKeyId) || newKeyId === member.room.active_key_id) {
+    return res.status(400).json({ error: "Invalid key id." });
+  }
+  const parsed = await parseKeyWraps(roomId, req.body && req.body.wraps,
+    req.body && req.body.senderDeviceId, newKeyId);
+  if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+  // Rotation must deliver the new key to every current member device (and no one else).
+  const { data: currentMembers } = await supabase.from("room_members").select("user_id").eq("room_id", roomId);
+  const memberIds = (currentMembers || []).map(m => m.user_id);
+  const { data: deviceKeys } = await supabase.from("user_device_keys")
+    .select("user_id, device_id").in("user_id", memberIds).is("revoked_at", null).limit(200);
+  const covered = new Set(parsed.rows.map(r => `${r.recipient_user_id}:${r.recipient_device_id}`));
+  for (const dk of (deviceKeys || [])) {
+    if (!covered.has(`${dk.user_id}:${dk.device_id}`)) {
+      return res.status(400).json({ error: "Rotation must cover all current member devices." });
+    }
+  }
+  if (!parsed.rows.some(r => r.recipient_user_id === req.user.id)) {
+    return res.status(400).json({ error: "Rotating member needs a wrap for themselves." });
+  }
+  const { error: upErr } = await supabase.from("room_key_wraps")
+    .upsert(parsed.rows, { onConflict: "room_id,key_id,recipient_user_id,recipient_device_id" });
+  if (upErr) return res.status(500).json({ error: "Failed to store new key wraps." });
+  const { data: rotated, error: roomErr } = await supabase.from("rooms")
+    .update({ active_key_id: newKeyId, rotation_needed: false })
+    .eq("id", roomId).eq("active_key_id", member.room.active_key_id).select("id").maybeSingle();
+  if (roomErr) return res.status(500).json({ error: "Failed to activate new room key." });
+  if (!rotated) return res.status(409).json({ error: "Key generation changed; retry rotation." });
+  // Cut off old keys entirely: removed members keep no wraps at all.
+  await supabase.from("room_key_wraps").delete().eq("room_id", roomId).neq("key_id", newKeyId);
+  logEvent("room_key_rotated", req.user.id, { room_id: roomId });
+  broadcast("room-activity", { roomId, kind: "key-rotated" });
+  res.json({ ok: true, activeKeyId: newKeyId });
 }));
 
 app.get("/api/rooms/:id/keys", e2eeLimiter, requireAuth, asyncHandler(async (req, res) => {
@@ -1877,16 +1998,20 @@ app.get("/api/rooms/:id/keys", e2eeLimiter, requireAuth, asyncHandler(async (req
   const roomId = req.params.id;
   if (!UUID_RE.test(roomId)) return res.status(404).json({ error: "Not found." });
   const member = await membershipOf(roomId, req.user.id);
-  if (!member) return res.status(404).json({ error: "Not found." });
+  if (!member || member.room.mode !== "secret") return res.status(404).json({ error: "Not found." });
   const deviceId = String(req.query.deviceId || "").slice(0, 120);
   let q = supabase.from("room_key_wraps")
-    .select("key_id, recipient_device_id, ephemeral_pub_jwk, wrapped_key, wrap_iv, sender_device_id, created_at")
+    .select("key_id, recipient_device_id, ephemeral_pub_jwk, wrap_salt, wrapped_key, wrap_iv, sender_device_id, created_at")
     .eq("room_id", roomId).eq("recipient_user_id", req.user.id)
     .order("created_at", { ascending: false }).limit(50);
   if (deviceId) q = q.eq("recipient_device_id", deviceId);
   const { data, error } = await q;
   if (error) return res.status(500).json({ error: "Failed to load keys." });
-  res.json({ wraps: data || [] });
+  res.json({
+    wraps: data || [],
+    activeKeyId: member.room.active_key_id || null,
+    rotationNeeded: !!member.room.rotation_needed
+  });
 }));
 
 // -- LiveKit group calls (room-scoped) ---------------------------------------
@@ -1934,7 +2059,9 @@ async function roomSummary(roomRow, member, userId) {
     unread: Math.min(count || 0, 99),
     mutedUntil: member.muted_until || null,
     muted,
-    mode: roomRow.mode || "normal"
+    mode: roomRow.mode || "normal",
+    activeKeyId: (roomRow.mode || "normal") === "secret" ? (roomRow.active_key_id || null) : null,
+    rotationNeeded: (roomRow.mode || "normal") === "secret" ? !!roomRow.rotation_needed : false
   };
 }
 
@@ -1944,7 +2071,7 @@ app.get("/api/rooms", getLimiter, requireAuth, asyncHandler(async (req, res) => 
   if (error) return res.status(500).json({ error: "Could not load rooms." });
   if (!mem || !mem.length) return res.json({ rooms: [] });
   const { data: rooms, error: rErr } = await supabase
-    .from("rooms").select("id, name, owner_id, invite_code, created_at, mode")
+    .from("rooms").select("id, name, owner_id, invite_code, created_at, mode, active_key_id, rotation_needed")
     .in("id", mem.map(m => m.room_id)).is("deleted_at", null);
   if (rErr) return res.status(500).json({ error: "Could not load rooms." });
   const byId = new Map(mem.map(m => [m.room_id, m]));
@@ -1980,7 +2107,12 @@ app.post("/api/rooms", roomLimiter, requireAuth, asyncHandler(async (req, res) =
     return res.status(500).json({ error: "Could not create the room." });
   }
   logEvent("room_created", req.user.id, { room_id: room.id, mode });
-  res.status(201).json({ room: { id: room.id, name: room.name, role: "owner", inviteCode: room.invite_code, unread: 0, mode: room.mode || "normal" } });
+  res.status(201).json({ room: {
+    id: room.id, name: room.name, role: "owner", inviteCode: room.invite_code, unread: 0,
+    mode: room.mode || "normal",
+    activeKeyId: room.mode === "secret" ? (room.active_key_id || null) : null,
+    rotationNeeded: room.mode === "secret" ? !!room.rotation_needed : false
+  } });
 }));
 
 app.post("/api/rooms/join", joinLimiter, requireAuth, asyncHandler(async (req, res) => {
@@ -1988,7 +2120,7 @@ app.post("/api/rooms/join", joinLimiter, requireAuth, asyncHandler(async (req, r
   const code = normInvite((req.body || {}).code);
   if (code.length !== 10) return res.status(404).json({ error: BAD });
   const { data: room } = await supabase
-    .from("rooms").select("id, name, owner_id, invite_code").eq("invite_code", code).is("deleted_at", null).maybeSingle();
+    .from("rooms").select("id, name, owner_id, invite_code, mode, active_key_id, rotation_needed").eq("invite_code", code).is("deleted_at", null).maybeSingle();
   if (!room) return res.status(404).json({ error: BAD });
 
   const existing = await membershipOf(room.id, req.user.id);
@@ -2007,7 +2139,12 @@ app.post("/api/rooms/join", joinLimiter, requireAuth, asyncHandler(async (req, r
   if (error) return res.status(500).json({ error: "Could not join the room." });
   logEvent("room_joined", req.user.id, { room_id: room.id });
   broadcast("room-activity", { roomId: room.id, kind: "member-joined" });
-  res.json({ room: { id: room.id, name: room.name, role: "member", inviteCode: room.invite_code, unread: 0 } });
+  res.json({ room: {
+    id: room.id, name: room.name, role: "member", inviteCode: room.invite_code, unread: 0,
+    mode: room.mode || "normal",
+    activeKeyId: room.mode === "secret" ? (room.active_key_id || null) : null,
+    rotationNeeded: room.mode === "secret" ? !!room.rotation_needed : false
+  } });
 }));
 
 async function getPrefsMapSafe(userIds) {
@@ -2145,6 +2282,13 @@ app.post("/api/rooms/:id/kick", roomLimiter, requireAuth, asyncHandler(async (re
   const target = String((req.body || {}).userId || "");
   if (!UUID_RE.test(target) || target === req.user.id) return res.status(400).json({ error: "Invalid member." });
   await supabase.from("room_members").delete().eq("room_id", req.params.id).eq("user_id", target);
+  if (me.room.mode === "secret" && SECRET_ROOMS_ENABLED) {
+    // Cryptographic cut-off: delete the removed member's wraps and signal
+    // remaining key holders to rotate the room key immediately.
+    await supabase.from("room_key_wraps").delete().eq("room_id", req.params.id).eq("recipient_user_id", target);
+    await supabase.from("rooms").update({ rotation_needed: true }).eq("id", req.params.id);
+    broadcast("room-activity", { roomId: req.params.id, kind: "key-rotation-needed" });
+  }
   broadcast("room-activity", { roomId: req.params.id, kind: "kicked", userId: target });
   res.status(204).end();
 }));
@@ -2160,6 +2304,7 @@ async function closeRoom(roomId) {
   }
   // Clean up memberships and pins so deleted rooms don't count toward caps / linger.
   await supabase.from("room_members").delete().eq("room_id", roomId);
+  await supabase.from("room_key_wraps").delete().eq("room_id", roomId);
   await supabase.from("room_pins").delete().eq("room_id", roomId);
   broadcast("room-activity", { roomId, kind: "room-deleted" });
 }
@@ -2168,12 +2313,19 @@ app.post("/api/rooms/:id/leave", roomLimiter, requireAuth, asyncHandler(async (r
   const me = await membershipOf(req.params.id, req.user.id);
   if (!me) return res.status(404).json({ error: "Room not found." });
   await supabase.from("room_members").delete().eq("room_id", req.params.id).eq("user_id", req.user.id);
+  if (me.room.mode === "secret" && SECRET_ROOMS_ENABLED) {
+    await supabase.from("room_key_wraps").delete().eq("room_id", req.params.id).eq("recipient_user_id", req.user.id);
+  }
   if (me.role === "owner") {
     const { data: next } = await supabase
       .from("room_members").select("user_id").eq("room_id", req.params.id).order("joined_at", { ascending: true }).limit(1);
     if (next && next.length) {
       await supabase.from("room_members").update({ role: "owner" }).eq("room_id", req.params.id).eq("user_id", next[0].user_id);
       await supabase.from("rooms").update({ owner_id: next[0].user_id }).eq("id", req.params.id);
+      if (me.room.mode === "secret" && SECRET_ROOMS_ENABLED) {
+        await supabase.from("rooms").update({ rotation_needed: true }).eq("id", req.params.id);
+        broadcast("room-activity", { roomId: req.params.id, kind: "key-rotation-needed" });
+      }
       broadcast("room-activity", { roomId: req.params.id, kind: "owner-changed" });
     } else {
       await closeRoom(req.params.id);
@@ -2422,14 +2574,19 @@ app.post("/api/posts", postLimiter, requireAuth, upload.array("files", MAX_FILES
   let encPayload = null;
   if (isSecretRoom) {
     if (!SECRET_ROOMS_ENABLED) return res.status(404).json({ error: "Not found." });
+    if (req.body.text && String(req.body.text).trim()) {
+      return res.status(400).json({ error: "Plaintext posts are not allowed in secret rooms." });
+    }
     if (files.length > 0) return res.status(400).json({ error: "Encrypted attachments are not supported yet in secret rooms." });
     const ciphertext = String(req.body.ciphertext || "");
     const nonce = String(req.body.nonce || "");
     const keyId = String(req.body.key_id || req.body.keyId || "").slice(0, 120);
     const encVersion = Number(req.body.enc_version || req.body.encVersion || 1);
-    if (!ciphertext || !nonce || !keyId) return res.status(400).json({ error: "Encrypted message payload is required." });
-    if (ciphertext.length > 20000 || nonce.length > 500) return res.status(400).json({ error: "Encrypted message payload is too large." });
-    encPayload = { ciphertext, nonce, key_id: keyId, enc_version: Number.isFinite(encVersion) ? encVersion : 1 };
+    if (!/^[A-Za-z0-9_-]{4,120}$/.test(keyId) || encVersion !== 1
+      || !/^[A-Za-z0-9_-]{8,20000}$/.test(ciphertext) || !/^[A-Za-z0-9_-]{8,500}$/.test(nonce)) {
+      return res.status(400).json({ error: "Invalid encrypted message payload." });
+    }
+    encPayload = { ciphertext, nonce, key_id: keyId, enc_version: 1 };
     text = ""; // never store plaintext
   }
 
@@ -2623,12 +2780,13 @@ app.post("/api/posts/:id/reactions", reactionLimiter, requireAuth, asyncHandler(
   if (!REACTION_EMOJIS.has(emoji)) return res.status(400).json({ error: "Invalid reaction." });
 
   const { data: row, error: getErr } = await supabase
-    .from("posts").select("id, room_id, author_id").eq("id", id).is("deleted_at", null).maybeSingle();
+    .from("posts").select("id, room_id, author_id, encrypted").eq("id", id).is("deleted_at", null).maybeSingle();
   if (getErr) return res.status(500).json({ error: "Failed to react." });
   if (!row) return res.status(404).json({ error: "Post not found." });
   if (row.room_id) {
     const m = await membershipOf(row.room_id, req.user.id);
     if (!m) return res.status(404).json({ error: "Post not found." });
+    if (m.room.mode === "secret" || row.encrypted) return res.status(409).json({ error: "Reactions are not available in secret rooms." });
   }
   const { data: hidden } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).eq("post_id", id).maybeSingle();
   if (hidden) return res.status(404).json({ error: "Post not found." });
@@ -2683,8 +2841,12 @@ app.post("/api/posts/:id/edit", editLimiter, requireAuth, asyncHandler(async (re
   if (getErr) return res.status(500).json({ error: "Failed to edit post." });
   if (!row) return res.status(404).json({ error: "Post not found." });
   // Check membership before ownership so a non-member never learns a post exists.
-  if (row.room_id && !(await membershipOf(row.room_id, req.user.id))) {
+  const roomMember = row.room_id ? await membershipOf(row.room_id, req.user.id) : null;
+  if (row.room_id && !roomMember) {
     return res.status(404).json({ error: "Post not found." });
+  }
+  if ((roomMember && roomMember.room.mode === "secret") || row.encrypted) {
+    return res.status(409).json({ error: "Editing is not available in secret rooms." });
   }
   const { data: hidden } = await supabase.from("post_hidden").select("post_id").eq("user_id", req.user.id).eq("post_id", id).maybeSingle();
   if (hidden) return res.status(404).json({ error: "Post not found." });
@@ -2824,6 +2986,7 @@ app.post("/api/posts/:id/forward", forwardLimiter, requireAuth, asyncHandler(asy
   if (found.error) return res.status(500).json({ error: "Failed to forward post." });
   if (found.notFound) return res.status(404).json({ error: "Post not found." });
   const source = found.row;
+  if (source.encrypted) return res.status(409).json({ error: "Forwarding is not available for encrypted messages." });
 
   // Verify membership for every room target (public board is always allowed for an authed user).
   const targetRooms = new Map();
@@ -2831,6 +2994,7 @@ app.post("/api/posts/:id/forward", forwardLimiter, requireAuth, asyncHandler(asy
     if (target === null) continue;
     const m = await membershipOf(target, req.user.id);
     if (!m) return res.status(404).json({ error: "Destination not found." });
+    if (m.room.mode === "secret") return res.status(409).json({ error: "Forwarding into secret rooms is not available." });
     targetRooms.set(target, m.room);
   }
 

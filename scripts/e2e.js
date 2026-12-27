@@ -6,6 +6,7 @@
 const fs = require("fs");
 const path = require("path");
 const { createClient } = require("@supabase/supabase-js");
+const E2EE = require("../lib/e2ee-crypto");
 require("dotenv").config();
 
 const PORT = process.env.E2E_PORT || process.env.PORT || 3999;
@@ -856,6 +857,188 @@ async function main() {
   // wrong room / non-member for menu endpoints
   const starNoAuth = await fetch(`${BASE}/api/posts/${reactPost.id}/star`, { method:"POST" });
   check(starNoAuth.status === 401, `star unauthenticated -> 401 (got ${starNoAuth.status})`);
+
+  console.log("\nE2EE secret rooms (Phase 5)");
+  const secretOn = /window\.secret_rooms=true/.test(cfgJs);
+  const devA = "devA-" + STAMP, devB = "devB-" + STAMP;
+  const kpA = await E2EE.generateDeviceKeypair();
+  const kpB = await E2EE.generateDeviceKeypair();
+  const postJson = async (url, u, body) => {
+    const resp = await fetch(`${BASE}${url}`, {
+      method: "POST", headers: { ...auth(u), "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    });
+    return { resp, body: await resp.json().catch(() => ({})) };
+  };
+
+  if (!secretOn) {
+    check(/window\.secret_rooms=false/.test(cfgJs), "config.js exposes window.secret_rooms=false by default");
+    let p5 = await postJson("/api/e2ee/keys", A, { deviceId: devA, publicJwk: kpA.publicJwk });
+    check(p5.resp.status === 404, `e2ee key registration disabled -> 404 (got ${p5.resp.status})`);
+    p5 = await postJson("/api/rooms", A, { name: "Secret off", mode: "secret" });
+    check(p5.resp.status === 404, `secret room creation disabled -> 404 (got ${p5.resp.status})`);
+  } else {
+    let p5 = await postJson("/api/e2ee/keys", A, { deviceId: "bad id!", publicJwk: kpA.publicJwk });
+    check(p5.resp.status === 400, `invalid device id -> 400 (got ${p5.resp.status})`);
+    p5 = await postJson("/api/e2ee/keys", A, { deviceId: devA, publicJwk: { kty: "RSA" } });
+    check(p5.resp.status === 400, `invalid public JWK -> 400 (got ${p5.resp.status})`);
+    p5 = await postJson("/api/e2ee/keys", A, { deviceId: devA, publicJwk: kpA.publicJwk });
+    check(p5.resp.status === 200, `device key registration -> 200 (got ${p5.resp.status})`);
+    p5 = await postJson("/api/e2ee/keys", B, { deviceId: devB, publicJwk: kpB.publicJwk });
+    check(p5.resp.status === 200, `second device key registration -> 200 (got ${p5.resp.status})`);
+
+    p5 = await postJson("/api/rooms", A, { name: "Secret E2E", mode: "secret" });
+    const sRoom = p5.body.room || {};
+    check(p5.resp.status === 201 && sRoom.mode === "secret", `create secret room -> 201 secret (got ${p5.resp.status})`);
+    check(sRoom.activeKeyId === null && sRoom.rotationNeeded === false, "new secret room has no active key yet");
+
+    // Non-members cannot read key material or post into the secret room.
+    for (const ep of [`/api/rooms/${sRoom.id}/member-keys`, `/api/rooms/${sRoom.id}/keys`]) {
+      const rr = await fetch(`${BASE}${ep}`, { headers: auth(C) });
+      check(rr.status === 404, `non-member GET ${ep.split("/").pop()} -> 404 (got ${rr.status})`);
+    }
+    p5 = await postJson(`/api/rooms/${sRoom.id}/key-request`, C);
+    check(p5.resp.status === 404, `non-member key-request -> 404 (got ${p5.resp.status})`);
+    p5 = await postJson(`/api/rooms/${sRoom.id}/keys`, C, { wraps: [] });
+    check(p5.resp.status === 404, `non-member key grant -> 404 (got ${p5.resp.status})`);
+    p5 = await postJson("/api/posts", C, { room: sRoom.id, ciphertext: "AAAAAAAA", nonce: "AAAAAAAA", key_id: "k_test123" });
+    check(p5.resp.status === 404, `non-member encrypted post -> 404 (got ${p5.resp.status})`);
+
+    // Creator activates the first room key with a self-wrap only.
+    const roomKey1 = E2EE.roomKeyToB64u(E2EE.createRoomKey());
+    const keyId1 = E2EE.newKeyId();
+    const wrapA1 = await E2EE.wrapRoomKey(roomKey1, kpA.publicJwk);
+    p5 = await postJson(`/api/rooms/${sRoom.id}/keys`, A, {
+      activate: true, senderDeviceId: devA,
+      wraps: [{ keyId: keyId1, recipientUserId: A.id, recipientDeviceId: devA, ...wrapA1 }]
+    });
+    check(p5.resp.status === 200 && p5.body.activeKeyId === keyId1, `activate room key -> 200 (got ${p5.resp.status})`);
+
+    const keysA = await (await fetch(`${BASE}/api/rooms/${sRoom.id}/keys?deviceId=${devA}`, { headers: auth(A) })).json();
+    check(keysA.activeKeyId === keyId1 && (keysA.wraps || []).length === 1, "active key wrap is visible to owner device");
+    check(await E2EE.unwrapRoomKey(keysA.wraps[0], kpA.privateJwk) === roomKey1, "owner device unwraps the real room key");
+
+    // Plaintext is rejected; real ciphertext round-trips through the API.
+    p5 = await postJson("/api/posts", A, { room: sRoom.id, text: "plaintext leak" });
+    check(p5.resp.status === 400, `plaintext in secret room -> 400 (got ${p5.resp.status})`);
+    const secretText = "secret message from e2e";
+    const encPostId1 = crypto.randomUUID();
+    const aad1 = E2EE.aadForPost({ encVersion: 1, roomId: sRoom.id, keyId: keyId1, id: encPostId1, authorId: A.id });
+    const env1 = await E2EE.encryptText(roomKey1, secretText, aad1);
+    p5 = await postJson("/api/posts", A, {
+      id: encPostId1, room: sRoom.id, text: "", ciphertext: env1.ciphertext, nonce: env1.nonce,
+      key_id: keyId1, enc_version: 1
+    });
+    const secretPost = p5.body;
+    check(p5.resp.status === 201 && secretPost.encrypted === true, `encrypted post -> 201 (got ${p5.resp.status})`);
+    check(secretPost.text === "" && secretPost.ciphertext === env1.ciphertext, "server stores ciphertext, never plaintext");
+    const decrypted = await E2EE.decryptText(roomKey1, secretPost, E2EE.aadForPost({
+      encVersion: secretPost.encVersion, roomId: secretPost.roomId,
+      keyId: secretPost.keyId, id: secretPost.id, authorId: secretPost.authorId
+    }));
+    check(decrypted === secretText, "encrypted post decrypts with its AAD-bound room key");
+
+    // Secret rooms disable reactions, edits, forwarding, export and search.
+    p5 = await postJson(`/api/posts/${secretPost.id}/reactions`, A, { emoji: "👍" });
+    check(p5.resp.status === 409, `reaction on encrypted post -> 409 (got ${p5.resp.status})`);
+    p5 = await postJson(`/api/posts/${secretPost.id}/edit`, A, { text: "tamper" });
+    check(p5.resp.status === 409, `edit on encrypted post -> 409 (got ${p5.resp.status})`);
+    p5 = await postJson(`/api/posts/${secretPost.id}/forward`, A, { targets: [null] });
+    check(p5.resp.status === 409, `forward encrypted post -> 409 (got ${p5.resp.status})`);
+    r = await fetch(`${BASE}/api/rooms/${sRoom.id}/export`, { headers: auth(A) });
+    check(r.status === 409, `export secret room -> 409 (got ${r.status})`);
+    if (/window\.search_enabled=true/.test(cfgJs)) {
+      r = await fetch(`${BASE}/api/search?q=${encodeURIComponent("secret")}`, { headers: auth(A) });
+      const sr = await r.json().catch(() => ({}));
+      check(r.status === 200 && !(sr.posts || []).some(p => p.id === secretPost.id), "search excludes secret room posts");
+    }
+
+    // New member gets a key wrap only after joining, via an existing key holder.
+    p5 = await postJson("/api/rooms/join", B, { code: sRoom.inviteCode });
+    check(p5.resp.status === 200 && p5.body.room.mode === "secret", `B joins secret room -> 200 (got ${p5.resp.status})`);
+    const keysB0 = await (await fetch(`${BASE}/api/rooms/${sRoom.id}/keys?deviceId=${devB}`, { headers: auth(B) })).json();
+    check((keysB0.wraps || []).length === 0, "new member has no key wraps before grant");
+    p5 = await postJson(`/api/rooms/${sRoom.id}/key-request`, B);
+    check(p5.resp.status === 200 && p5.body.activeKeyId === keyId1, `new member key-request -> 200 (got ${p5.resp.status})`);
+
+    const memberKeys = await (await fetch(`${BASE}/api/rooms/${sRoom.id}/member-keys`, { headers: auth(A) })).json();
+    check((memberKeys.keys || []).some(k => k.user_id === B.id && k.device_id === devB), "member-keys lists B's registered device");
+    const wrapB1 = await E2EE.wrapRoomKey(roomKey1, kpB.publicJwk);
+    p5 = await postJson(`/api/rooms/${sRoom.id}/keys`, A, {
+      senderDeviceId: devA,
+      wraps: [{ keyId: keyId1, recipientUserId: B.id, recipientDeviceId: devB, ...wrapB1 }]
+    });
+    check(p5.resp.status === 200, `owner grants key wrap to B -> 200 (got ${p5.resp.status})`);
+    const keysB1 = await (await fetch(`${BASE}/api/rooms/${sRoom.id}/keys?deviceId=${devB}`, { headers: auth(B) })).json();
+    check(await E2EE.unwrapRoomKey(keysB1.wraps[0], kpB.privateJwk) === roomKey1, "B unwraps the granted room key");
+    check(await E2EE.decryptText(roomKey1, secretPost, E2EE.aadForPost({
+      encVersion: secretPost.encVersion, roomId: secretPost.roomId,
+      keyId: secretPost.keyId, id: secretPost.id, authorId: secretPost.authorId
+    })) === secretText, "B decrypts the existing secret message");
+
+    // Wrap authorization: non-member recipient and wrong key generation are rejected.
+    const wrapC = await E2EE.wrapRoomKey(roomKey1, kpA.publicJwk);
+    p5 = await postJson(`/api/rooms/${sRoom.id}/keys`, A, {
+      senderDeviceId: devA,
+      wraps: [{ keyId: keyId1, recipientUserId: C.id, recipientDeviceId: devA, ...wrapC }]
+    });
+    check(p5.resp.status === 404, `wrap for non-member -> 404 (got ${p5.resp.status})`);
+    p5 = await postJson(`/api/rooms/${sRoom.id}/keys`, A, {
+      senderDeviceId: devA,
+      wraps: [{ keyId: E2EE.newKeyId(), recipientUserId: A.id, recipientDeviceId: devA, ...wrapA1 }]
+    });
+    check(p5.resp.status === 400, `wrap for wrong key generation -> 400 (got ${p5.resp.status})`);
+
+    // Only the owner can rotate; kicking B deletes B's wraps and demands rotation.
+    p5 = await postJson(`/api/rooms/${sRoom.id}/rotate`, B, { newKeyId: E2EE.newKeyId(), wraps: [] });
+    check(p5.resp.status === 403, `non-owner rotate -> 403 (got ${p5.resp.status})`);
+    r = await fetch(`${BASE}/api/rooms/${sRoom.id}/kick`, {
+      method: "POST", headers: { ...auth(A), "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: B.id })
+    });
+    check(r.status === 204, `owner kicks B -> 204 (got ${r.status})`);
+    const { data: wrapsAfterKick } = await admin.from("room_key_wraps").select("recipient_user_id").eq("room_id", sRoom.id);
+    check(!(wrapsAfterKick || []).some(w => w.recipient_user_id === B.id), "kicked member's key wraps are deleted");
+    const stateAfterKick = await (await fetch(`${BASE}/api/rooms/${sRoom.id}/keys`, { headers: auth(A) })).json();
+    check(stateAfterKick.rotationNeeded === true, "kick marks key rotation as needed");
+
+    const roomKey2 = E2EE.roomKeyToB64u(E2EE.createRoomKey());
+    const keyId2 = E2EE.newKeyId();
+    const wrapA2 = await E2EE.wrapRoomKey(roomKey2, kpA.publicJwk);
+    p5 = await postJson(`/api/rooms/${sRoom.id}/rotate`, A, {
+      newKeyId: keyId2, senderDeviceId: devA,
+      wraps: [{ keyId: keyId2, recipientUserId: A.id, recipientDeviceId: devA, ...wrapA2 }]
+    });
+    check(p5.resp.status === 200 && p5.body.activeKeyId === keyId2, `owner rotates room key -> 200 (got ${p5.resp.status})`);
+    const { data: wrapsAfterRotate } = await admin.from("room_key_wraps").select("key_id").eq("room_id", sRoom.id);
+    check((wrapsAfterRotate || []).length === 1 && wrapsAfterRotate[0].key_id === keyId2, "old key generation wraps are deleted on rotation");
+    const encPostId2 = crypto.randomUUID();
+    const aad2 = E2EE.aadForPost({ encVersion: 1, roomId: sRoom.id, keyId: keyId2, id: encPostId2, authorId: A.id });
+    const env2 = await E2EE.encryptText(roomKey2, "after rotation", aad2);
+    p5 = await postJson("/api/posts", A, {
+      id: encPostId2, room: sRoom.id, text: "", ciphertext: env2.ciphertext, nonce: env2.nonce,
+      key_id: keyId2, enc_version: 1
+    });
+    check(p5.resp.status === 201, `post with rotated key -> 201 (got ${p5.resp.status})`);
+    let oldKeyRejected = false;
+    try {
+      await E2EE.decryptText(roomKey1, p5.body, E2EE.aadForPost({
+        encVersion: 1, roomId: sRoom.id, keyId: keyId2, id: p5.body.id, authorId: A.id
+      }));
+    } catch (_) { oldKeyRejected = true; }
+    check(oldKeyRejected, "old room key cannot decrypt post sent after rotation");
+
+    // Re-joining B must not receive any wrap for the rotated key.
+    p5 = await postJson("/api/rooms/join", B, { code: sRoom.inviteCode });
+    check(p5.resp.status === 200, `kicked B can rejoin -> 200 (got ${p5.resp.status})`);
+    const keysB2 = await (await fetch(`${BASE}/api/rooms/${sRoom.id}/keys?deviceId=${devB}`, { headers: auth(B) })).json();
+    check(!(keysB2.wraps || []).some(w => w.key_id === keyId2), "rejoined B has no wrap for the rotated key");
+
+    r = await fetch(`${BASE}/api/rooms/${sRoom.id}`, { method: "DELETE", headers: auth(A) });
+    check(r.status === 200 || r.status === 204, `delete secret room -> ${r.status}`);
+    const { data: wrapsAfterDelete } = await admin.from("room_key_wraps").select("id").eq("room_id", sRoom.id);
+    check((wrapsAfterDelete || []).length === 0, "deleting secret room removes its key wraps");
+  }
 
   console.log("\nCleanup");
   const removed = await cleanup();

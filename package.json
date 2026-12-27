@@ -12,7 +12,7 @@
     "provision-admin": "node scripts/provision-admin.js",
     "backfill-profiles": "node scripts/backfill-profiles.js",
     "preflight": "node scripts/preflight.js",
-    "test": "node --test tests/notify.test.js tests/outbox.test.js tests/moderation.test.js tests/alive.test.js tests/calls.test.js tests/ssrf.test.js",
+    "test": "node --test tests/notify.test.js tests/outbox.test.js tests/moderation.test.js tests/alive.test.js tests/calls.test.js tests/ssrf.test.js tests/e2ee.test.js",
     "e2e": "node scripts/e2e.js",
     "test:outbox-ui": "playwright test tests/outbox-ui.spec.mjs",
     "test:menu-ui": "playwright test tests/message-menu-ui.spec.mjs",

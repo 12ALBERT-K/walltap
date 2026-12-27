@@ -205,4 +205,20 @@ Reasoning:
 - [ ] Defer until Walltap has stable device/trust UX requirements
 - [ ] Reject for this product (use normal rooms only)
 
-**Stop point:** this RFC is the deliverable. No E2EE code was implemented.
+**Original stop point:** this RFC was the deliverable; implementation happened after an explicit "build it" decision, then a hardening pass.
+
+## 15. Implemented Phase 5 hardening (`secret_rooms`, default off)
+
+- `lib/e2ee-crypto.js`: shared WebCrypto primitives — ECDH P-256 + HKDF-SHA256 wrap keys (legacy saltless wraps stay decryptable), AES-256-GCM message encryption with AAD binding `(version, roomId, keyId, postId, authorId)`, and user-held backup JSON.
+- `public/e2ee.js`: IndexedDB device keypair and optional backup import/export; private keys never leave the device.
+- Server endpoints (all behind `secret_rooms`, RLS + `REVOKE ALL` on key tables, rate-limited):
+  - `POST /api/e2ee/keys` — register a device's ECDH public JWK.
+  - `GET /api/rooms/:id/member-keys` — current members' active device public keys.
+  - `POST /api/rooms/:id/key-request` — content-free broadcast asking existing holders for a grant.
+  - `POST /api/rooms/:id/keys` — store/activate key wraps for current members only.
+  - `GET /api/rooms/:id/keys` — caller's wraps plus `activeKeyId`/`rotationNeeded`.
+  - `POST /api/rooms/:id/rotate` — owner-only rotation with proof of active-key possession; wraps must cover every current member device; deletes all older key-generation wraps.
+- Removing or kicking a member deletes their wraps and sets `rotation_needed`; leaving deletes the leaver's wraps. Room deletion removes all wraps.
+- Secret rooms reject plaintext posts, attachments, edits, reactions and forwards; search, export, bots and webhooks are disabled for them; push content stays generic.
+- Client: "Waiting for key access" state, automatic key grants/rotation on room-activity broadcasts, encrypted feed refresh, and backup/restore UI in room info. Decrypted plaintext is never cached in localStorage.
+- Known MVP limits: no encrypted attachments, no device revocation UI, no client-side decrypted export, and recovery-code password reset still loses secret-room access without a saved backup or another trusted device.

@@ -1559,7 +1559,8 @@
     <p class="notify-modal-sub">Rooms are private groups. Only people with the invite code can read or post.</p>
     <label class="notify-quiet-label" for="room-name-input">Create a room</label>
     <input id="room-name-input" class="room-input" type="text" maxlength="40" placeholder="Room name" autocomplete="off" />
-    <label class="notify-opt" style="margin-top:8px;display:flex;gap:8px;align-items:flex-start;"><input type="checkbox" id="room-secret-toggle" /> <span>Create as secret room (end-to-end encrypted). <strong>Warning:</strong> if you reset your password with a recovery code, secret-room messages may become unreadable on a new device unless you have a key backup.</span></label>`n    <div class="notify-modal-actions"><button id="room-create-btn" class="notify-save" type="button">Create room</button></div>
+    <label class="notify-opt" style="margin-top:8px;display:flex;gap:8px;align-items:flex-start;"><input type="checkbox" id="room-secret-toggle" /> <span>Create as secret room (end-to-end encrypted). <strong>Warning:</strong> if you reset your password with a recovery code, secret-room messages may become unreadable on a new device unless you have a key backup.</span></label>
+    <div class="notify-modal-actions"><button id="room-create-btn" class="notify-save" type="button">Create room</button></div>
     <div class="notify-quiet-label" style="margin-top:12px;">Join with invite code</div>
     <input id="room-code-input" class="room-input" type="text" maxlength="20" placeholder="Invite code" autocomplete="off" autocapitalize="characters" spellcheck="false" />
     <div class="notify-modal-actions"><button id="room-join-btn" class="notify-secondary" type="button">Join room</button></div>
@@ -1599,7 +1600,32 @@
       <button id="roominfo-leave" class="notify-secondary" type="button">Leave room</button>
       <button id="roominfo-delete" class="notify-secondary" type="button" style="display:none;color:#dc322f;border-color:#dc322f;">Delete room</button>
     </div>
+    <div id="e2ee-room-box" style="display:none;margin-top:12px;">
+      <div class="notify-quiet-label">End-to-end encryption</div>
+      <div id="e2ee-room-status" class="notify-modal-sub"></div>
+      <div class="notify-modal-actions">
+        <button id="e2ee-backup-btn" class="notify-secondary" type="button">Backup encryption key</button>
+        <button id="e2ee-restore-btn" class="notify-secondary" type="button">Restore encryption backup</button>
+      </div>
+    </div>
     <div id="roominfo-error" class="notify-modal-msg"></div>
+  </div>
+</div>
+
+<!-- Encryption backup / restore -->
+<div id="e2ee-backup-overlay" class="notify-modal" style="display:none;" aria-hidden="true">
+  <div class="notify-modal-card" role="dialog" aria-modal="true" aria-labelledby="e2ee-backup-title">
+    <div class="notify-modal-head">
+      <h2 id="e2ee-backup-title">Encryption backup</h2>
+      <button id="e2ee-backup-close" class="notify-close" aria-label="Close" type="button">x</button>
+    </div>
+    <p id="e2ee-backup-help" class="notify-modal-sub"></p>
+    <textarea id="e2ee-backup-text" rows="6" style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;"></textarea>
+    <div class="notify-modal-actions">
+      <button id="e2ee-backup-download" class="notify-secondary" type="button" style="display:none;">Download file</button>
+      <button id="e2ee-backup-apply" class="notify-save" type="button">Save</button>
+    </div>
+    <div id="e2ee-backup-err" class="notify-modal-msg"></div>
   </div>
 </div>
 
@@ -1775,9 +1801,13 @@
 <script src="/vendor/supabase.js"></script>
 <!-- Offline outbox (IndexedDB): must load before app.js -->
 <script src="outbox.js"></script>
+<!-- E2EE crypto primitives + device keystore (must load before app.js) -->
+<script src="/e2ee-crypto.js"></script>
+<script src="/e2ee.js"></script>
 <!-- Frontend logic -->
 <script src="app.js"></script>
 </body>
 </html>
+
 
 
