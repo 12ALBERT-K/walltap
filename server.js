@@ -76,6 +76,7 @@ const SEARCH_ENABLED = flagEnabled("search", "SEARCH_ENABLED");
 const EXPORT_ENABLED = flagEnabled("export_transcript", "EXPORT_TRANSCRIPT_ENABLED");
 const MEDIA_PREVIEWS_ENABLED = flagEnabled("media_previews", "MEDIA_PREVIEWS_ENABLED");
 const BOTS_ENABLED = flagEnabled("bots", "BOTS_ENABLED"); // default off (risky)
+const ADMIN_MODERATION_ENABLED = flagEnabled("admin_moderation", "ADMIN_MODERATION_ENABLED");
 // LiveKit group calls (room-scoped). Requires LIVEKIT_* env vars; never logged.
 const LIVEKIT_URL = String(process.env.LIVEKIT_URL || "").trim();
 const LIVEKIT_API_KEY = String(process.env.LIVEKIT_API_KEY || "").trim();
@@ -3007,6 +3008,30 @@ async function main() {
       connectRealtime();
       ready = true;
       notify.startDigestJob(supabase, logEvent);
+
+const SOFT_DELETE_RETENTION_DAYS = 30;
+async function cleanupSoftDeletedFilesOnce() {
+  if (!ADMIN_MODERATION_ENABLED || !supabase) return 0;
+  const cutoff = new Date(Date.now() - SOFT_DELETE_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const { data: posts, error } = await supabase.from("posts")
+    .select("id").not("deleted_at", "is", null).lt("deleted_at", cutoff).limit(100);
+  if (error || !posts || !posts.length) return 0;
+  const ids = posts.map(p => p.id);
+  const { data: files } = await supabase.from("post_files")
+    .select("post_id,file_name,thumb_name").in("post_id", ids).limit(500);
+  const names = [];
+  for (const f of (files || [])) { if (f.file_name) names.push(f.file_name); if (f.thumb_name) names.push(f.thumb_name); }
+  if (names.length) {
+    for (let i = 0; i < names.length; i += 100) {
+      await supabase.storage.from(STORAGE_BUCKET).remove(names.slice(i, i + 100)).catch(() => {});
+    }
+  }
+  if ((files || []).length) {
+    await supabase.from("post_files").delete().in("post_id", ids).catch(() => {});
+  }
+  return (files || []).length;
+}
+setInterval(() => { cleanupSoftDeletedFilesOnce().catch(() => {}); }, 24 * 60 * 60 * 1000).unref?.();
       console.log(`   Ready         -> yes (attempt ${attempt})\n`);
       return;
     } catch (err) {
