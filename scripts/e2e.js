@@ -640,6 +640,93 @@ async function main() {
       "last seen is coarse when visible");
   }
 
+  console.log("\nCalls and multi-device (Phase 3)");
+  const cfgJs = await (await fetch(`${BASE}/config.js`)).text().catch(() => "");
+  check(/window\.call_log=true/.test(cfgJs), "config.js exposes window.call_log=true");
+
+  // Fresh UUIDs per run so repeats against a long-lived server aren't stale.
+  const call1 = crypto.randomUUID();
+  const call2 = crypto.randomUUID();
+  r = await fetch(`${BASE}/api/call/notify`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ to: B.id, callId: call1 }) });
+  const notify1 = await r.json().catch(() => ({}));
+  check(r.status === 200 && notify1.callId === call1, `POST /api/call/notify with callId -> 200 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/call/notify`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ to: B.id, callId: call1 }) });
+  check(r.status === 200, `repeated notify with same callId is idempotent (got ${r.status})`);
+  r = await fetch(`${BASE}/api/call/notify`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ to: B.id, callId: "not-a-uuid" }) });
+  check(r.status === 400, `invalid callId -> 400 (got ${r.status})`);
+
+  // Busy: B is already in call1, so B -> C must be rejected.
+  r = await fetch(`${BASE}/api/call/notify`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ to: C.id, callId: call2 }) });
+  check(r.status === 409, `second simultaneous call -> 409 busy (got ${r.status})`);
+
+  // State lookup + authorization: only caller/callee can read it.
+  r = await fetch(`${BASE}/api/calls/${call1}`, { headers: auth(B) });
+  const st1 = await r.json().catch(() => ({}));
+  check(r.status === 200 && st1.state === "ringing" && st1.remainingMs > 0 && st1.remainingMs <= 30000,
+    `callee sees ringing state within 30s (got ${r.status}, ${JSON.stringify(st1.remainingMs)})`);
+  r = await fetch(`${BASE}/api/calls/${call1}`, { headers: auth(C) });
+  check(r.status === 404, `outsider cannot read call state -> 404 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/${call1}/event`, { method:"POST", headers:{...auth(C),"Content-Type":"application/json"}, body: JSON.stringify({ outcome:"answered" }) });
+  check(r.status === 404, `outsider cannot report call outcome -> 404 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/${call1}/event`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ outcome:"bogus" }) });
+  check(r.status === 400, `invalid call outcome -> 400 (got ${r.status})`);
+
+  // Answer + complete: no missed-call entry.
+  r = await fetch(`${BASE}/api/calls/${call1}/event`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ outcome:"answered" }) });
+  check(r.status === 200, `callee answers -> 200 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/${call1}/event`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ outcome:"completed" }) });
+  check(r.status === 200, `caller completes -> 200 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/${call1}/event`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ outcome:"completed" }) });
+  check(r.status === 410, `duplicate terminal outcome -> 410 stale (got ${r.status})`);
+  r = await fetch(`${BASE}/api/call/notify`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ to: B.id, callId: call1 }) });
+  check(r.status === 410, `stale callId cannot start a new call -> 410 (got ${r.status})`);
+  await new Promise(res => setTimeout(res, 150)); // allow fire-and-forget DB write
+  r = await fetch(`${BASE}/api/calls/events/${call1}`, { headers: auth(A) });
+  const evA = await r.json().catch(() => ({}));
+  check(r.status === 200 && evA.event && evA.event.reason === "completed" && !!evA.event.answeredAt,
+    `caller can read completed event (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/events/${call1}`, { headers: auth(B) });
+  check(r.status === 200, `callee can read completed event (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/events/${call1}`, { headers: auth(C) });
+  check(r.status === 404, `outsider cannot read call event -> 404 (got ${r.status})`);
+
+  // Missed call: recorded once, shows up in B's header log with unread badge.
+  const call3 = crypto.randomUUID();
+  r = await fetch(`${BASE}/api/call/notify`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ to: B.id, callId: call3 }) });
+  check(r.status === 200, `new call from A to B -> 200 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/${call3}/event`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ outcome:"missed" }) });
+  check(r.status === 200, `callee reports missed -> 200 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/${call3}/event`, { method:"POST", headers:{...auth(B),"Content-Type":"application/json"}, body: JSON.stringify({ outcome:"missed" }) });
+  check(r.status === 410, `duplicate missed report ignored -> 410 (got ${r.status})`);
+  await new Promise(res => setTimeout(res, 150));
+  r = await fetch(`${BASE}/api/calls/missed`, { headers: auth(B) });
+  const missedB = await r.json().catch(() => ({}));
+  check(r.status === 200 && missedB.unread === 1 && (missedB.missed || []).length === 1
+    && missedB.missed[0].id === call3 && missedB.missed[0].callerName,
+    `missed-call log shows one unread entry with caller name (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/missed`, { headers: auth(A) });
+  const missedA = await r.json().catch(() => ({}));
+  check(r.status === 200 && (missedA.missed || []).length === 0, "caller has no missed-call entry");
+  r = await fetch(`${BASE}/api/calls/missed/seen`, { method:"POST", headers: auth(B) });
+  check(r.status === 200, `clearing missed badge -> 200 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/calls/missed`, { headers: auth(B) });
+  const missedAfter = await r.json().catch(() => ({}));
+  check(missedAfter.unread === 0, "missed badge clears after seen");
+
+  console.log("\nGroup calls (LiveKit)");
+  const groupRoomId = room.room && room.room.id;
+  r = await fetch(`${BASE}/api/livekit/token`, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ roomId: groupRoomId }) });
+  check(r.status === 401, `POST /api/livekit/token unauth -> 401 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/livekit/token`, { method:"POST", headers:{...auth(C),"Content-Type":"application/json"}, body: JSON.stringify({ roomId: groupRoomId }) });
+  check(r.status === 404, `non-member cannot mint room call token -> 404 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/livekit/token`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ roomId: "not-a-uuid" }) });
+  check(r.status === 400, `invalid roomId -> 400 (got ${r.status})`);
+  r = await fetch(`${BASE}/api/livekit/token`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ roomId: groupRoomId }) });
+  const lk = await r.json().catch(() => ({}));
+  check(r.status === 200 && typeof lk.token === "string" && lk.token.length > 20, `member gets group call token -> 200 (got ${r.status})`);
+  check(lk.roomName === `walltap-room-${groupRoomId}`, "group call token is scoped to the room");
+  check(typeof lk.url === "string" && lk.url.startsWith("wss://"), "group call returns configured LiveKit URL");
+
   console.log("\nMessage menu (Phase 2A)");
   // reaction replace/remove (one reaction per user per message)
   const r1 = await fetch(`${BASE}/api/posts/${reactPost.id}/reactions`, { method:"POST", headers:{...auth(A),"Content-Type":"application/json"}, body: JSON.stringify({ emoji: "👍" }) });

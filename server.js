@@ -9,6 +9,8 @@ const { hasVapid, getPublicKey, isAllowedEndpoint } = require("./lib/push");
 const notify = require("./lib/notify");
 const mod = require("./lib/moderation");
 const alive = require("./lib/alive");
+const callHelpers = require("./lib/calls");
+const { AccessToken } = require("livekit-server-sdk");
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -66,6 +68,14 @@ const REPORTS_ENABLED = flagEnabled("reports", "REPORTS_ENABLED");
 const TYPING_ENABLED = flagEnabled("typing", "TYPING_ENABLED");
 const RECEIPTS_ENABLED = flagEnabled("receipts", "RECEIPTS_ENABLED");
 const VOICE_NOTES_ENABLED = flagEnabled("voice_notes", "VOICE_NOTES_ENABLED");
+// Phase 3 feature flag: 1:1 call log / missed-call header UI.
+const CALL_LOG_ENABLED = flagEnabled("call_log", "CALL_LOG_ENABLED");
+// LiveKit group calls (room-scoped). Requires LIVEKIT_* env vars; never logged.
+const LIVEKIT_URL = String(process.env.LIVEKIT_URL || "").trim();
+const LIVEKIT_API_KEY = String(process.env.LIVEKIT_API_KEY || "").trim();
+const LIVEKIT_API_SECRET = String(process.env.LIVEKIT_API_SECRET || "").trim();
+const LIVEKIT_CONFIGURED = !!(LIVEKIT_URL && LIVEKIT_API_KEY && LIVEKIT_API_SECRET);
+const GROUP_CALLS_ENABLED = flagEnabled("group_calls", "GROUP_CALLS_ENABLED") && LIVEKIT_CONFIGURED;
 const REPORT_AUTO_HIDE_THRESHOLD = mod.autoHideThreshold(process.env.REPORT_AUTO_HIDE_THRESHOLD);
 const SYNC_MAX_DAYS = 7;
 const SYNC_MAX_ITEMS = 200;
@@ -374,14 +384,32 @@ const SCHEMA_SQL = `
     ignored_digests  integer NOT NULL DEFAULT 0,
     read_receipts    boolean NOT NULL DEFAULT true,
     last_seen_visible boolean NOT NULL DEFAULT true,
+    missed_seen_at   timestamptz,
     created_at       timestamptz NOT NULL DEFAULT now(),
     updated_at       timestamptz NOT NULL DEFAULT now()
   );
   ALTER TABLE notification_prefs ADD COLUMN IF NOT EXISTS read_receipts boolean NOT NULL DEFAULT true;
   ALTER TABLE notification_prefs ADD COLUMN IF NOT EXISTS last_seen_visible boolean NOT NULL DEFAULT true;
+  ALTER TABLE notification_prefs ADD COLUMN IF NOT EXISTS missed_seen_at timestamptz;
   ALTER TABLE notification_prefs ENABLE ROW LEVEL SECURITY;
   REVOKE ALL ON public.notification_prefs FROM anon, authenticated;
   REVOKE ALL ON public.push_subscriptions FROM anon, authenticated;
+
+  -- Phase 3: 1:1 call events. The id is the client-generated call UUID, so a
+  -- missed call is recorded at most once even across devices and retries.
+  CREATE TABLE IF NOT EXISTS call_events (
+    id          uuid PRIMARY KEY,
+    caller      uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    callee      uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    started_at  timestamptz NOT NULL DEFAULT now(),
+    answered_at timestamptz,
+    ended_at    timestamptz,
+    reason      text NOT NULL CHECK (reason IN ('missed','declined','busy','canceled','completed','failed'))
+  );
+  CREATE INDEX IF NOT EXISTS call_events_callee_idx ON call_events(callee, started_at DESC);
+  CREATE INDEX IF NOT EXISTS call_events_caller_idx ON call_events(caller, started_at DESC);
+  ALTER TABLE call_events ENABLE ROW LEVEL SECURITY;
+  REVOKE ALL ON public.call_events FROM anon, authenticated;
 
 
   -- admin_profiles: exposes auth.users.email to admins only.
@@ -469,6 +497,11 @@ const SCHEMA_SQL = `
     IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='events' AND policyname='events readable own') THEN
       CREATE POLICY "events readable own" ON events FOR SELECT USING (auth.uid() = user_id);
     END IF;
+
+    -- Defense in depth: only the caller or callee may ever read a call event.
+    DROP POLICY IF EXISTS "call_events readable by participants" ON call_events;
+    CREATE POLICY "call_events readable by participants" ON call_events
+      FOR SELECT TO authenticated USING (auth.uid() = caller OR auth.uid() = callee);
 
     -- Presence needs a SELECT policy on realtime.presences in addition to the
     -- realtime.messages policies above (used by the calls channel in Phase 3).
@@ -612,7 +645,10 @@ app.get("/config.js", (req, res) => {
     `window.reports=${JSON.stringify(REPORTS_ENABLED)};` +
     `window.typing=${JSON.stringify(TYPING_ENABLED)};` +
     `window.receipts=${JSON.stringify(RECEIPTS_ENABLED)};` +
-    `window.voice_notes=${JSON.stringify(VOICE_NOTES_ENABLED)};`
+    `window.voice_notes=${JSON.stringify(VOICE_NOTES_ENABLED)};` +
+    `window.call_log=${JSON.stringify(CALL_LOG_ENABLED)};` +
+    `window.group_calls=${JSON.stringify(GROUP_CALLS_ENABLED)};` +
+    `window.livekit_url=${JSON.stringify(GROUP_CALLS_ENABLED ? LIVEKIT_URL : "")};`
   );
 });
 
@@ -1174,22 +1210,179 @@ app.post("/api/notifications/seen", pushLimiter, requireAuth, asyncHandler(async
   }
 }));
 
-// Call push notify: client calls when inviting a peer who appears offline.
+// -- 1:1 Calls / missed-call log (Phase 3) -----------------------------------
+// The server owns call state so multiple devices cannot start two calls or
+// record the same missed call twice. Group calls are explicitly out of scope.
+const callEventLimiter = rateLimit({ windowMs: 60 * 1000, max: 40 });
+
+async function persistCallEvent(rec) {
+  if (!CALL_LOG_ENABLED || !supabase) return;
+  try {
+    const { error } = await supabase.from("call_events").upsert({
+      id: rec.id,
+      caller: rec.caller,
+      callee: rec.callee,
+      started_at: new Date(rec.startedAt).toISOString(),
+      answered_at: rec.answeredAt ? new Date(rec.answeredAt).toISOString() : null,
+      ended_at: new Date(rec.endedAt).toISOString(),
+      reason: rec.reason
+    }, { onConflict: "id", ignoreDuplicates: true });
+    if (error) console.error("call_events insert failed:", error.message);
+  } catch (err) {
+    console.error("call_events insert threw:", err.message);
+  }
+}
+
+const callRegistry = callHelpers.createCallRegistry({
+  onRecord: (rec) => { persistCallEvent(rec).catch(() => {}); }
+});
+
+// Call push notify: client calls when inviting a peer, carrying the call's UUID
+// so a tapped push restores that exact call state (and stale pushes are ignored).
 app.post("/api/call/notify", callNotifyLimiter, requireAuth, asyncHandler(async (req, res) => {
   const to = String((req.body && req.body.to) || "");
-  if (!to || to === req.user.id || to.length > 100) return res.status(400).json({ error: "Invalid request." });
+  const callId = String((req.body && req.body.callId) || "");
+  if (!to || to === req.user.id || to.length > 100 || !UUID_RE.test(to)) {
+    return res.status(400).json({ error: "Invalid request." });
+  }
+  // Legacy clients without a callId still work; the server mints one for them.
+  const effectiveCallId = callId || crypto.randomUUID();
+  if (callId && !callHelpers.isValidCallId(callId)) {
+    return res.status(400).json({ error: "Invalid call id." });
+  }
   try {
-    // confirm target exists
     const { data: target } = await supabase.from("profiles").select("id").eq("id", to).maybeSingle();
     if (!target) return res.status(404).json({ error: "Not found." });
-    // fire-and-forget
-    notify.notifyIncomingCall(supabase, logEvent, to, req.author).catch(() => {});
-    res.json({ ok: true });
+    const started = callRegistry.begin(effectiveCallId, req.user.id, to);
+    if (started.invalid) return res.status(400).json({ error: "Invalid call id." });
+    if (started.stale) return res.status(410).json({ error: "Call expired." });
+    if (started.busy) return res.status(409).json({ error: "Busy.", busy: true, callId: started.busyCallId });
+    if (!started.existing) {
+      // fire-and-forget: notifications never fail a request
+      notify.notifyIncomingCall(supabase, logEvent, to, req.author, { callId: effectiveCallId }).catch(() => {});
+    }
+    res.json({ ok: true, callId: effectiveCallId, expiresAt: new Date(started.expiresAt).toISOString() });
   } catch (_) {
     res.status(500).json({ error: "Failed to send notification." });
   }
 }));
 
+// Missed-call log for the header: count badge + list, newest first.
+// Static paths must be registered before /api/calls/:callId.
+app.get("/api/calls/missed", callEventLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!CALL_LOG_ENABLED) return res.status(404).json({ error: "Not found." });
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 50));
+  try {
+    const [{ data: rows }, { data: pref }] = await Promise.all([
+      supabase.from("call_events").select("id, caller, started_at, ended_at, reason")
+        .eq("callee", req.user.id).eq("reason", "missed")
+        .order("started_at", { ascending: false }).limit(limit),
+      supabase.from("notification_prefs").select("missed_seen_at").eq("user_id", req.user.id).maybeSingle()
+    ]);
+    const list = rows || [];
+    const seenAt = pref && pref.missed_seen_at ? Date.parse(pref.missed_seen_at) : 0;
+    const ids = [...new Set(list.map(r => r.caller))];
+    const { data: profiles } = ids.length
+      ? await supabase.from("profiles").select("id, username").in("id", ids)
+      : { data: [] };
+    const names = new Map((profiles || []).map(p => [p.id, p.username]));
+    const missed = list.map(r => ({
+      id: r.id, caller: r.caller, callerName: names.get(r.caller) || "user",
+      startedAt: r.started_at, endedAt: r.ended_at, reason: r.reason,
+      unread: Number.isFinite(seenAt) && Date.parse(r.started_at) > seenAt
+    }));
+    res.json({ missed, unread: missed.filter(m => m.unread).length });
+  } catch (_) {
+    res.status(500).json({ error: "Failed." });
+  }
+}));
+
+app.post("/api/calls/missed/seen", callEventLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!CALL_LOG_ENABLED) return res.status(404).json({ error: "Not found." });
+  try {
+    const now = new Date().toISOString();
+    const { error } = await supabase.from("notification_prefs").upsert(
+      { user_id: req.user.id, missed_seen_at: now, updated_at: now },
+      { onConflict: "user_id" }
+    );
+    if (error) throw error;
+    res.json({ ok: true });
+  } catch (_) {
+    res.status(500).json({ error: "Failed." });
+  }
+}));
+
+// State lookup for a push tap or a second device: only caller/callee can see it.
+app.get("/api/calls/:callId", callEventLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const st = callRegistry.state(req.params.callId, req.user.id);
+  if (!st) return res.status(404).json({ error: "Not found." });
+  if (st.state !== "ended") {
+    try {
+      const { data: profiles } = await supabase.from("profiles").select("id, username")
+        .in("id", [st.caller, st.callee]);
+      const names = new Map((profiles || []).map(p => [p.id, p.username]));
+      st.callerName = names.get(st.caller) || "user";
+      st.calleeName = names.get(st.callee) || "user";
+    } catch (_) {}
+  }
+  res.json(st);
+}));
+
+// Terminal / answered call transitions. Terminal outcomes are idempotent and
+// the 30s ring window expires stale callIds instead of recording them.
+app.post("/api/calls/:callId/event", callEventLimiter, requireAuth, asyncHandler(async (req, res) => {
+  const outcome = String((req.body && req.body.outcome) || "").trim().toLowerCase();
+  const result = callRegistry.event(req.params.callId, req.user.id, outcome);
+  if (result.invalid) return res.status(400).json({ error: "Invalid outcome." });
+  if (result.notFound) return res.status(404).json({ error: "Not found." });
+  if (result.stale) return res.status(410).json({ error: "Call expired." });
+  res.json({ ok: true, callId: req.params.callId, answered: !!result.answered, recorded: !!result.recorded });
+}));
+
+// Single event read: only the caller or callee may read it (others get 404).
+app.get("/api/calls/events/:id", callEventLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!CALL_LOG_ENABLED || !UUID_RE.test(req.params.id)) return res.status(404).json({ error: "Not found." });
+  try {
+    const { data } = await supabase.from("call_events").select("*")
+      .eq("id", req.params.id).maybeSingle();
+    if (!data || (data.caller !== req.user.id && data.callee !== req.user.id)) {
+      return res.status(404).json({ error: "Not found." });
+    }
+    res.json({ event: {
+      id: data.id, caller: data.caller, callee: data.callee,
+      startedAt: data.started_at, answeredAt: data.answered_at,
+      endedAt: data.ended_at, reason: data.reason
+    } });
+  } catch (_) {
+    res.status(500).json({ error: "Failed." });
+  }
+}));
+
+
+// -- LiveKit group calls (room-scoped) ---------------------------------------
+// Token minting only; LiveKit handles media. Credentials never logged.
+const livekitTokenLimiter = rateLimit({ windowMs: 60 * 1000, max: 20 });
+app.post("/api/livekit/token", livekitTokenLimiter, requireAuth, asyncHandler(async (req, res) => {
+  if (!GROUP_CALLS_ENABLED) return res.status(404).json({ error: "Not found." });
+  const roomId = String((req.body && req.body.roomId) || "").trim();
+  if (!UUID_RE.test(roomId)) return res.status(400).json({ error: "Invalid room." });
+  // Membership check - uniform 404 for missing/unauthorized.
+  const { data: member, error } = await supabase.from("room_members")
+    .select("role").eq("room_id", roomId).eq("user_id", req.user.id).maybeSingle();
+  if (error || !member) return res.status(404).json({ error: "Not found." });
+
+  const roomName = `walltap-room-${roomId}`;
+  const identity = String(req.user.id);
+  const name = String(req.author || "user").slice(0, 40);
+  try {
+    const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { identity, name, ttl: "1h" });
+    at.addGrant({ roomJoin: true, room: roomName, canPublish: true, canSubscribe: true, canPublishData: true });
+    const token = await at.toJwt();
+    res.json({ token, url: LIVEKIT_URL, roomName });
+  } catch (_) {
+    res.status(500).json({ error: "Failed to create call token." });
+  }
+}));
 
 // -- Rooms (groups) ----------------------------------------------------------
 // Anyone signed in can create a room and share its invite code; only members can
@@ -1864,17 +2057,32 @@ app.post("/api/posts/:id/reactions", reactionLimiter, requireAuth, asyncHandler(
   if (hidden) return res.status(404).json({ error: "Post not found." });
 
   // One reaction per user per message: same emoji toggles off; different replaces.
-  const { data: existing } = await supabase
-    .from("post_reactions").select("emoji").eq("post_id", id).eq("user_id", req.user.id).maybeSingle();
+  // Use list (not maybeSingle) so legacy duplicate rows / old PK states don't 500.
+  const { data: existingRows, error: exErr } = await supabase
+    .from("post_reactions").select("emoji").eq("post_id", id).eq("user_id", req.user.id).limit(5);
+  if (exErr) return res.status(500).json({ error: "Failed to react." });
+  const existing = (existingRows || [])[0] || null;
   let reacted = false;
   if (existing && existing.emoji === emoji) {
     const { error: delErr } = await supabase.from("post_reactions").delete().eq("post_id", id).eq("user_id", req.user.id);
     if (delErr) return res.status(500).json({ error: "Failed to react." });
   } else {
-    const { error: upErr } = await supabase
+    // Delete-then-insert works across both old (post_id,user_id,emoji) and new
+    // (post_id,user_id) PK schemas; the unique index migration normalizes it.
+    if (existing) {
+      const { error: delErr } = await supabase.from("post_reactions").delete().eq("post_id", id).eq("user_id", req.user.id);
+      if (delErr) return res.status(500).json({ error: "Failed to react." });
+    }
+    const { error: insErr } = await supabase
       .from("post_reactions")
-      .upsert({ post_id: id, user_id: req.user.id, emoji, created_at: new Date().toISOString() }, { onConflict: "post_id,user_id" });
-    if (upErr) return res.status(500).json({ error: "Failed to react." });
+      .insert({ post_id: id, user_id: req.user.id, emoji, created_at: new Date().toISOString() });
+    if (insErr) {
+      // Race/legacy-schema fallback: try upsert on the new PK if it exists.
+      const { error: upErr } = await supabase
+        .from("post_reactions")
+        .upsert({ post_id: id, user_id: req.user.id, emoji, created_at: new Date().toISOString() }, { onConflict: "post_id,user_id" });
+      if (upErr) return res.status(500).json({ error: "Failed to react." });
+    }
     reacted = true;
   }
 

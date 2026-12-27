@@ -111,6 +111,11 @@ Schema is applied to your Supabase project automatically on boot
 | `typing` | default `1`; `0` disables typing indicators and `/api/rooms/:id/typing` |
 | `receipts` | default `1`; `0` disables read receipts (the read marker is still recorded) |
 | `voice_notes` | default `1`; `0` hides the recorder and inline playback speed control |
+| `call_log` | default `1`; `0` disables missed-call recording and the header missed-call log |
+| `group_calls` | default `1`; requires LiveKit env vars; `0` disables room group calls |
+| `LIVEKIT_URL` | LiveKit server URL (e.g. `wss://...livekit.cloud`); required for group calls |
+| `LIVEKIT_API_KEY` | LiveKit API key; required for group calls |
+| `LIVEKIT_API_SECRET` | LiveKit API secret; required for group calls |
 | `REPORT_AUTO_HIDE_THRESHOLD` | default `0` (off); when `N>0`, a post is auto-hidden after `N` distinct pending reports |
 
 After first boot, confirm the log shows `Schema → ensured` and
@@ -426,3 +431,35 @@ endpoints.
 
 Schema additions use `ADD COLUMN IF NOT EXISTS`; `notification_prefs` and
 `push_subscriptions` have RLS enabled and `REVOKE ALL ... FROM anon, authenticated`.
+
+## Group Calls (LiveKit)
+
+Room-scoped group calls use LiveKit when `group_calls` is enabled and LiveKit
+env vars are configured. The server only mints a scoped room token
+(`POST /api/livekit/token`) after auth + room membership checks (missing/unauthorized
+returns 404). LiveKit credentials stay server-side; the client receives only a
+short-lived join token and the configured LiveKit URL. Existing 1:1 WebRTC calls
+remain unchanged.
+
+## Calls & Multi-Device (Phase 3)
+
+Enabled by default behind `call_log` (exposed at `/config.js`). **Group calls
+are intentionally not built** — calls remain 1:1 voice/video over WebRTC.
+
+- **Call log:** `call_events(id, caller, callee, started_at, answered_at,
+  ended_at, reason)` has RLS restricted to the caller/callee plus
+  `REVOKE ALL ... FROM anon, authenticated`. The server is authoritative: a
+  missed call is recorded once (30s ring timeout, `ON CONFLICT DO NOTHING`),
+  even if the callee never opened the browser.
+- **Missed-call header log:** `GET /api/calls/missed` returns missed calls for
+  the signed-in user with an unread count (`notification_prefs.missed_seen_at`),
+  cleared via `POST /api/calls/missed/seen`. Tapping an entry calls back.
+  `GET /api/calls/events/:id` returns `404` for anyone other than the
+  caller/callee.
+- **Push call state:** `POST /api/call/notify` carries a `callId`, so a tapped
+  push (`/?n=call&callId=...`) restores that exact ringing state via
+  `GET /api/calls/:callId`. Stale callIds (past the 30s ring) are ignored.
+- **Presence & busy:** realtime presence is deduplicated by user id, so several
+  signed-in devices show one online entry and the user goes offline only when
+  the last device disconnects. One active call per user across all devices is
+  enforced server-side (`409` busy + `call-busy` signal).

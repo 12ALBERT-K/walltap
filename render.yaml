@@ -43,6 +43,18 @@
         value: "1"
       - key: voice_notes
         value: "1"
+      # Phase 3: 1:1 call log / missed calls
+      - key: call_log
+        value: "1"
+      # Group calls (LiveKit) - set secrets in Render dashboard, not here
+      - key: group_calls
+        value: "1"
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
       - key: REPORT_AUTO_HIDE_THRESHOLD
         value: "0"
       # Optional TURN relay for calls. Set these in the Render dashboard

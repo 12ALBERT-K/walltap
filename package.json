@@ -12,16 +12,18 @@
     "provision-admin": "node scripts/provision-admin.js",
     "backfill-profiles": "node scripts/backfill-profiles.js",
     "preflight": "node scripts/preflight.js",
-    "test": "node --test tests/notify.test.js tests/outbox.test.js tests/moderation.test.js tests/alive.test.js",
+    "test": "node --test tests/notify.test.js tests/outbox.test.js tests/moderation.test.js tests/alive.test.js tests/calls.test.js",
     "e2e": "node scripts/e2e.js",
     "test:outbox-ui": "playwright test tests/outbox-ui.spec.mjs",
     "test:menu-ui": "playwright test tests/message-menu-ui.spec.mjs",
-    "test:phase2c-ui": "playwright test tests/phase2c-ui.spec.mjs"
+    "test:phase2c-ui": "playwright test tests/phase2c-ui.spec.mjs",
+    "test:phase3-ui": "playwright test tests/phase3-ui.spec.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.116.0",
     "dotenv": "^18.0.0",
     "express": "^4.19.2",
+    "livekit-server-sdk": "^2.21.0",
     "multer": "^2.2.0",
     "pg": "^8.23.0",
     "web-push": "^4.0.0"
