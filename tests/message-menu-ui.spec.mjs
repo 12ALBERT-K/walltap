@@ -134,6 +134,33 @@ test('keyboard focus opens the menu, arrows navigate, and Escape returns focus t
   await expect(bubble).toBeFocused();
 });
 
+test('reaction controls live only in the menu; chips reopen it and encrypted posts show none', async ({ page }) => {
+  const now = Date.now();
+  const base = { authorId: 'u1', author: 'alice', roomId: null, replyTo: null, editedAt: null, timestamp: now, files: [] };
+  const posts = [
+    { ...base, id: 'p1', text: 'reactable', reactions: [{ emoji: '👍', count: 1 }], myReactions: ['👍'] },
+    { ...base, id: 'p2', text: '', encrypted: true, ciphertext: 'AAAA', nonce: 'AAAA', keyId: 'k1', encVersion: 1,
+      reactions: [{ emoji: '👍', count: 1 }], myReactions: ['👍'] },
+  ];
+  await stubApp(page, { posts });
+  await page.goto(BASE);
+  const p1 = page.locator('section.post[data-id="p1"]');
+  await expect(p1.locator('.reaction-picker')).toHaveCount(0);
+  const chip = p1.locator('.reaction-chip');
+  await expect(chip).toContainText('👍 1');
+  await chip.click();
+  await expect(page.locator('#msg-menu')).toBeVisible();
+  await expect(page.locator('#msg-menu-reactions .msg-menu-react')).toHaveCount(7);
+
+  const p2 = page.locator('section.post[data-id="p2"]');
+  await expect(p2.locator('.reaction-chip')).toHaveCount(0);
+  await expect(p2.locator('.reaction-picker')).toHaveCount(0);
+  await p2.locator('.bubble').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#msg-menu')).toBeVisible();
+  await expect(page.locator('#msg-menu-reactions .msg-menu-react')).toHaveCount(0);
+});
+
 test('message_menu=0 hides the chevron and starred view', async ({ page }) => {
   const now = Date.now();
   const posts = [{ id: 'p1', text: 'hidden menu', authorId: 'u1', author: 'alice', roomId: null, replyTo: null, editedAt: null, timestamp: now, reactions: [], myReactions: [], files: [] }];

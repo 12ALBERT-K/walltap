@@ -373,10 +373,9 @@
     .post-action { border:none; background:none; color:var(--text-sub); cursor:pointer; font:inherit; font-size:.72rem; padding:0; }
     .post-action:hover { color: var(--teal-dark); text-decoration: underline; }
     .reactions { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
-    .reaction-chip { border:1px solid var(--border); background:var(--bg); color:var(--base01); border-radius:999px; padding:1px 7px; font-size:.72rem; cursor:pointer; }
+    .reaction-chip { border:1px solid var(--border); background:var(--bg); color:var(--base01); border-radius:999px; padding:1px 7px; font-size:.72rem; cursor:default; }
+    button.reaction-chip { cursor:pointer; }
     .reaction-chip.mine { border-color: var(--green); background: rgba(37,211,102,.12); }
-    .reaction-picker { display:flex; gap:4px; margin-top:6px; flex-wrap:wrap; }
-    .reaction-pick { border:none; background:transparent; cursor:pointer; font-size:1rem; line-height:1; padding:2px; }
     .reply-bar { display:none; align-items:center; justify-content:space-between; gap:10px; padding:6px 12px; margin:0 0 6px; background:var(--base2); border-left:3px solid var(--green); border-radius:8px; font-size:.8rem; color:var(--base01); }
     .reply-bar.show { display:flex; }
     .reply-bar button { border:none; background:none; cursor:pointer; color:var(--text-sub); font-size:1rem; }
@@ -1235,6 +1234,8 @@
     /* Phase 2A message action menu */
     .post .bubble { position: relative; }
     .msg-chevron { position:absolute; top:2px; right:2px; width:44px; height:44px; border:none; background:rgba(0,0,0,.18); color:var(--text-sub); border-radius:12px; cursor:pointer; display:none; align-items:center; justify-content:center; font-size:16px; line-height:1; padding:0; }
+    /* Keep the meta/delete row clear of the chevron on short bubbles. */
+    .post.has-msg-menu .post-meta { padding-right: 2.75rem; }
     .post:hover .msg-chevron, .post:focus-within .msg-chevron, .post.menu-open .msg-chevron { display:flex; }
     @media (hover: none) { .msg-chevron { display:none !important; } }
     .msg-menu { position:fixed; z-index:1200; width:min(340px, calc(100vw - 16px)); display:flex; flex-direction:column; gap:8px; background:transparent; border:none; box-shadow:none; padding:0; transition:opacity .12s ease, transform .12s ease; }

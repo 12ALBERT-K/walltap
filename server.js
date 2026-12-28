@@ -1217,7 +1217,10 @@ function canSeeReply(target, viewerRoomId) {
 async function rowToPost(row, files = [], extras = {}) {
   const urls = await Promise.all(files.map(f => signUrl(f.file_name)));
   const thumbUrls = await Promise.all(files.map(f => f.thumb_name ? signUrl(f.thumb_name) : Promise.resolve("")));
-  const r = extras.reactions && extras.reactions.get(row.id);
+  // Secret rooms disable reactions: never expose reaction data for ciphertext posts,
+  // even if a legacy/DB-level row exists on the post.
+  const isEncrypted = !!row.encrypted;
+  const r = isEncrypted ? null : (extras.reactions && extras.reactions.get(row.id));
   let replyTo = null;
   if (row.reply_to && extras.replies) {
     const t = extras.replies.get(row.reply_to);
@@ -1247,7 +1250,7 @@ async function rowToPost(row, files = [], extras = {}) {
       url:      urls[i] || "",
       thumbUrl: thumbUrls[i] || ""
     })),
-    encrypted: !!row.encrypted,
+    encrypted: isEncrypted,
     ciphertext: row.ciphertext || null,
     nonce: row.nonce || null,
     keyId: row.key_id || null,

@@ -244,7 +244,6 @@ let pendingVoiceFile = null;
 const localIds  = new Set();
 let replyToPost = null;
 let outboxFlushing = false;
-const REACTION_EMOJIS = ["👍","❤️","😂","😮","😢","🔥"];
 let pinnedPosts = []; // [{id,text,author,...}] for current room
 let forwardTargetPost = null;
 let reportTargetPost = null;
@@ -449,16 +448,31 @@ async function refreshAttachmentUrls(postIds) {
 function renderReactions(post) {
   const wrap = document.createElement("div");
   wrap.className = "reactions";
+  if (post.encrypted) return wrap;
   (post.reactions || []).forEach(r => {
-    const b = document.createElement("button");
-    b.type = "button";
+    const interactive = !!MESSAGE_MENU_ON;
+    const b = document.createElement(interactive ? "button" : "span");
+    if (interactive) b.type = "button";
     b.className = "reaction-chip" + ((post.myReactions || []).includes(r.emoji) ? " mine" : "");
+    b.dataset.emoji = r.emoji;
     b.textContent = `${r.emoji} ${r.count}`;
-    b.title = "React";
-    b.addEventListener("click", () => toggleReaction(post.id, r.emoji));
+    if (interactive) {
+      b.title = "Change reaction";
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openReactionsMenuForPost(post.id, b);
+      });
+    }
     wrap.appendChild(b);
   });
   return wrap;
+}
+
+function openReactionsMenuForPost(postId, anchor) {
+  if (!MESSAGE_MENU_ON) return;
+  const section = feed.querySelector(`[data-id="${CSS.escape(postId)}"]`);
+  if (!section || !section._post) return;
+  openMsgMenu(section._post, section, anchor, anchor.getBoundingClientRect());
 }
 
 function renderReplyQuote(post) {
@@ -581,19 +595,7 @@ function createPostElement(post) {
   }
 
   const reactions = renderReactions(post);
-  if ((post.reactions || []).length) bubble.appendChild(reactions);
-
-  if (!post.encrypted) {
-    const picker = document.createElement("div");
-    picker.className = "reaction-picker";
-    REACTION_EMOJIS.forEach(emoji => {
-      const b = document.createElement("button");
-      b.type = "button"; b.className = "reaction-pick"; b.textContent = emoji; b.title = `React ${emoji}`;
-      b.addEventListener("click", () => toggleReaction(post.id, emoji));
-      picker.appendChild(b);
-    });
-    bubble.appendChild(picker);
-  }
+  if (!post.encrypted && (post.reactions || []).length) bubble.appendChild(reactions);
 
   const meta = document.createElement("div");
   meta.classList.add("post-meta");
@@ -1312,6 +1314,7 @@ function wireMessageMenu(section, post) {
   if (!bubble) return;
   bubble.tabIndex = 0;
   section._post = post;
+  section.classList.add("has-msg-menu");
   section.classList.toggle("select-mode", selectMode);
 
   let chevron = bubble.querySelector(".msg-chevron");
@@ -1588,8 +1591,8 @@ function applyReactionUpdate(postId, reactions, myReactions) {
   const postLike = { id: postId, reactions, myReactions: mine };
   const next = renderReactions(postLike);
   if (existing) existing.replaceWith(next); else {
-    const picker = section.querySelector(".reaction-picker");
-    if (picker) picker.insertAdjacentElement("beforebegin", next);
+    const meta = section.querySelector(".post-meta");
+    if (meta) meta.insertAdjacentElement("beforebegin", next);
     else section.querySelector(".bubble").appendChild(next);
   }
 }
@@ -1713,8 +1716,6 @@ function renderPendingPost(item) {
       });
     }
   }
-  const picker = section.querySelector(".reaction-picker");
-  if (picker) picker.remove();
   const actions = section.querySelector(".post-actions");
   if (actions) actions.remove();
   const del = section.querySelector(".post-delete");

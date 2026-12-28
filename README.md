@@ -310,10 +310,12 @@ Enabled by default behind `message_menu` (also exposed to the browser at
   flips to stay in the viewport, supports arrow keys and `Esc`, closes on
   outside click/scroll/action, returns focus to the bubble, uses 44 px targets,
   and respects `prefers-reduced-motion`. Text selection still works.
-- **Quick reactions:** six emoji plus a curated 24-emoji palette (`+`). Each user
-  has **one** reaction per message: the same emoji removes it, a different emoji
-  replaces it (schema keeps the latest row on migration). Broadcasts stay
-  content-free.
+- **Quick reactions:** reactions are added and changed only from the message
+  menu — six quick emoji plus a curated 24-emoji palette (`+`). Existing reaction
+  chips stay on the message as a read-only summary and reopen the menu when
+  tapped. Each user has **one** reaction per message: the same emoji removes it,
+  a different emoji replaces it (schema keeps the latest row on migration).
+  Broadcasts stay content-free. Secret rooms show no reactions.
 - **Actions:** Reply (quote in the same feed), Copy (text + attachment names),
   Forward, Star, Select, Report, Delete (own "Delete for everyone" via the
   existing soft delete, or "Delete for me" via `post_hidden`), and — for your

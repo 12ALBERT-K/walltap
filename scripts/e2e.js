@@ -941,6 +941,14 @@ async function main() {
     // Secret rooms disable reactions, edits, forwarding, export and search.
     p5 = await postJson(`/api/posts/${secretPost.id}/reactions`, A, { emoji: "👍" });
     check(p5.resp.status === 409, `reaction on encrypted post -> 409 (got ${p5.resp.status})`);
+    // Defense in depth: even a DB-level reaction row is never returned for ciphertext posts.
+    const { error: seedErr } = await admin.from("post_reactions").insert({ post_id: secretPost.id, user_id: A.id, emoji: "👍" });
+    check(!seedErr, `seed legacy reaction on encrypted post (${seedErr ? seedErr.message : "ok"})`);
+    r = await fetch(`${BASE}/api/posts?room=${encodeURIComponent(sRoom.id)}`, { headers: auth(A) });
+    const feedA = await r.json().catch(() => []);
+    const seenEnc = (Array.isArray(feedA) ? feedA : []).find(p => p.id === secretPost.id);
+    check(!!seenEnc && (seenEnc.reactions || []).length === 0 && (seenEnc.myReactions || []).length === 0,
+      "encrypted post returns no reactions in feed");
     p5 = await postJson(`/api/posts/${secretPost.id}/edit`, A, { text: "tamper" });
     check(p5.resp.status === 409, `edit on encrypted post -> 409 (got ${p5.resp.status})`);
     p5 = await postJson(`/api/posts/${secretPost.id}/forward`, A, { targets: [null] });

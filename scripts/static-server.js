@@ -18,11 +18,16 @@ const TYPES = {
 
 http.createServer((req, res) => {
   const pathname = decodeURIComponent((req.url || "/").split("?")[0]);
-  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const file = path.resolve(ROOT, rel);
-  if (!file.startsWith(ROOT + path.sep) && file !== path.join(ROOT, "index.html")) {
-    res.writeHead(403).end();
-    return;
+  let file;
+  if (pathname === "/e2ee-crypto.js") {
+    file = path.join(__dirname, "..", "lib", "e2ee-crypto.js");
+  } else {
+    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    file = path.resolve(ROOT, rel);
+    if (!file.startsWith(ROOT + path.sep) && file !== path.join(ROOT, "index.html")) {
+      res.writeHead(403).end();
+      return;
+    }
   }
   fs.readFile(file, (err, body) => {
     if (err) { res.writeHead(404).end("Not found."); return; }
